@@ -408,6 +408,9 @@ impl App {
             }
             Button::Mic => {
                 self.shared.voice_to_chat.store(false, Ordering::SeqCst);
+                if !self.voice.is_listening() {
+                    self.wake.stop();
+                }
                 self.voice.toggle();
                 if self.voice.is_listening() {
                     self.warm_feed();

@@ -104,6 +104,9 @@ impl Agent {
         let active_skills = crate::skills::active(&cfg.skills);
         system.push_str(&super::extensions_prompt(&active_skills, false));
         let mut specs = crate::tools::specs();
+        // In a live voice call the model speaks directly via native audio;
+        // exposing `say` causes Gemini Live to emit silent text captions instead.
+        specs.retain(|s| s.name != "say");
         specs.extend(super::extension_specs(&active_skills));
 
         self.shared.set_status(Status::Thinking);
@@ -212,6 +215,18 @@ impl Agent {
                             self.shared.ui.lock().live_partial.clear();
                             self.shared.push_feed(FeedKind::User, t.trim().to_string());
                             self.log("user", t.trim());
+                            let wake_name = self.shared.config.read().voice.wake_name.clone();
+                            if crate::wake::match_sleep(t.trim(), &wake_name) {
+                                log::info!("live: sleep word heard ({:?})", t.trim());
+                                let name = crate::wake::primary_name(&wake_name);
+                                self.shared.push_feed(
+                                    FeedKind::System,
+                                    format!("Sleeping — say \"hey {name}\" to wake."),
+                                );
+                                self.shared.ui.lock().mic_off = true;
+                                hung_up = true;
+                                break;
+                            }
                         }
                         self.shared.repaint();
                     }
@@ -545,7 +560,7 @@ fn clip(s: &str, max: usize) -> String {
 
 const LIVE_PROMPT: &str = "\n\nLIVE SESSION: You are in a live voice call. You see a continuous \
 video of the screen (the newest frame is the current state) and hear the user directly. Talk \
-like a person on a call: short, natural sentences. Act with the tools while you talk; you don't \
+out loud directly in audio like a person on a call: short, natural sentences. Act with the tools while you talk; you don't \
 need to wait for permission for ordinary steps. If the user interrupts, stop and listen. Work one \
 step at a time: after each action you get the new screen, so check it worked before the next step \
 (open the compose window, see it open, then type). If a result says the screen didn't change, the \

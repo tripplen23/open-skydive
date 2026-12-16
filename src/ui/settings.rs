@@ -312,6 +312,24 @@ impl SettingsPage {
                 });
             }
             row(ui, pal, "", |ui| {
+                ui.checkbox(&mut v.wake_word_enabled, "Wake word (hands-free)");
+            });
+            if v.wake_word_enabled {
+                row(ui, pal, "Assistant name", |ui| {
+                    text(ui, &mut v.wake_name, "skydive, sky dive", 260.0);
+                });
+                row(ui, pal, "", |ui| {
+                    let name = crate::wake::primary_name(&v.wake_name);
+                    ui.label(
+                        RichText::new(format!(
+                            "Say \"hey {name}\" to wake; \"sleep {name}\" or \"stop {name}\" to sleep. Comma-separated aliases are supported."
+                        ))
+                        .size(12.0)
+                        .color(pal.muted),
+                    );
+                });
+            }
+            row(ui, pal, "", |ui| {
                 ui.checkbox(&mut v.early_start, "Start while I'm still talking");
             });
             row(ui, pal, "Pause ends phrase", |ui| {

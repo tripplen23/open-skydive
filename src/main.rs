@@ -28,6 +28,7 @@ mod ui;
 mod usage;
 mod vertex_auth;
 mod voice;
+mod wake;
 mod watch;
 
 use std::sync::Arc;

@@ -608,6 +608,23 @@ fn transcriber(
                     }
                     ui.live_transcript.push_str(&t);
                 }
+                // Sleep phrase ("sleep <name>", "stop <name>", "bye <name>"):
+                // turn off the microphone and return to wake-word standby.
+                if crate::wake::match_sleep(&t, &cfg.wake_name) {
+                    log::info!("sleep word heard: {t:?}");
+                    if shared.running.load(Ordering::SeqCst) {
+                        shared.request_stop();
+                        let _ = agent.send(AgentCmd::Stop);
+                    }
+                    shared.ui.lock().mic_off = true;
+                    let name = crate::wake::primary_name(&cfg.wake_name);
+                    shared.push_feed(
+                        crate::shared::FeedKind::System,
+                        format!("Sleeping — say \"hey {name}\" to wake."),
+                    );
+                    shared.repaint();
+                    continue;
+                }
                 // "stop", "wait", "go ahead"… act at once, without the model.
                 if crate::intent::handle(&shared, &agent, &t) {
                     continue;
@@ -663,7 +680,7 @@ fn transcribe(
 
 /// On-device recognition with the macOS Speech framework.
 #[cfg(target_os = "macos")]
-mod system {
+pub(crate) mod system {
     use anyhow::{anyhow, bail, Result};
     use block2::RcBlock;
     use objc2::AllocAnyThread;
@@ -930,7 +947,7 @@ mod system {
 }
 
 #[cfg(not(target_os = "macos"))]
-mod system {
+pub(crate) mod system {
     use anyhow::{bail, Result};
     pub fn authorize() -> Result<()> {
         bail!("on-device speech is only available on macOS; set [voice] engine = \"api\"")

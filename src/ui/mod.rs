@@ -122,6 +122,7 @@ pub struct App {
     feed: Arc<LiveFeed>,
     usage: Arc<Usage>,
     voice: Voice,
+    wake: crate::wake::WakeWatcher,
     input: String,
     expanded: bool,
     settings_open: bool,
@@ -203,6 +204,7 @@ impl App {
             feed,
             usage,
             voice,
+            wake: crate::wake::WakeWatcher::new(),
             input: String::new(),
             // The "bar" snapshot view opens like a click on the orb: just the bar.
             expanded: view != "bar",
@@ -392,6 +394,9 @@ impl eframe::App for App {
         // The chat window borrows the bar's microphone.
         let toggle = std::mem::take(&mut self.shared.ui.lock().mic_toggle);
         if toggle {
+            if !self.voice.is_listening() {
+                self.wake.stop();
+            }
             self.voice.toggle();
             if self.voice.is_listening() && !self.shared.voice_to_chat.load(Ordering::SeqCst) {
                 self.warm_feed();
@@ -400,6 +405,24 @@ impl eframe::App for App {
         let mic_off = std::mem::take(&mut self.shared.ui.lock().mic_off);
         if mic_off && self.voice.is_listening() {
             self.voice.stop();
+        }
+        // Hands-free wake word ("hey <name>") wakes the microphone while idle.
+        if let Some(trailing) = self.wake.take_trigger() {
+            self.wake.stop();
+            self.shared.voice_to_chat.store(false, Ordering::SeqCst);
+            if !self.voice.is_listening() {
+                if let Err(e) = self.voice.start() {
+                    self.shared.push_feed(FeedKind::Error, format!("Microphone: {e:#}"));
+                } else {
+                    self.warm_feed();
+                    if !trailing.is_empty() {
+                        let _ = self.agent.send(AgentCmd::Message(trailing));
+                    }
+                }
+            }
+        }
+        if self.snapshot.is_none() {
+            self.wake.sync(&self.shared, self.voice.is_listening());
         }
         self.shared.ui.lock().listening = self.voice.is_listening();
 
@@ -674,6 +697,9 @@ impl App {
                         .on_hover_text(if listening { "Stop listening" } else { "Talk to Open Skydive" });
                     if r.clicked() {
                         self.shared.voice_to_chat.store(false, Ordering::SeqCst);
+                        if !self.voice.is_listening() {
+                            self.wake.stop();
+                        }
                         self.voice.toggle();
                         if self.voice.is_listening() {
                             self.warm_feed();
