@@ -1,0 +1,39 @@
+# Google Cloud Vertex AI (reuses gcloud credentials).
+# Uses GOOGLE_CLOUD_PROJECT / GOOGLE_CLOUD_LOCATION when vertex_project or
+# vertex_location is omitted.
+
+[model]
+provider = "google_vertex"
+vertex_project = "your-gcp-project"
+vertex_location = "global"
+name = "gemini-3.5-flash-lite"
+vision = true
+tool_protocol = "native"
+coordinate_space = "normalized1000"
+max_tokens = 1024
+temperature = 0.2
+thinking_budget = 0
+
+[fastest_model]
+provider = "google_vertex"
+vertex_project = "your-gcp-project"
+vertex_location = "global"
+name = "gemini-3.5-flash-lite"
+vision = true
+tool_protocol = "native"
+coordinate_space = "normalized1000"
+thinking_budget = 0
+
+[capture]
+fps = 10
+frames_per_turn = 1
+image_width = 1024
+jpeg_quality = 70
+
+[realtime]
+enabled = true
+provider = "vertexgemini"
+vertex_project = "your-gcp-project"
+vertex_location = "us-central1"
+model = "gemini-live-2.5-flash-native-audio"
+frames_per_second = 1.0
