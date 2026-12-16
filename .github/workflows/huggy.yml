@@ -28,7 +28,8 @@ jobs:
 
   command:
     if: >-
-      (github.event_name == 'pull_request_review_comment' ||
+      ((github.event_name == 'pull_request_review_comment' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
        (github.event_name == 'issue_comment' && github.event.issue.pull_request)) &&
       github.event.comment.user.type != 'Bot' &&
       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
@@ -50,10 +51,24 @@ jobs:
     concurrency:
       group: huggy-cmd-${{ github.event.issue.number || github.event.pull_request.number }}
       cancel-in-progress: false
-      queue: max
     steps:
+      - name: Verify same-repo PR
+        id: check_repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+        run: |
+          HEAD_REPO="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.repo.full_name // ""')"
+          if [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then
+            echo "same_repo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping fork PR (${HEAD_REPO})"
+            echo "same_repo=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.check_repo.outputs.same_repo == 'true'
       - uses: tripplen23/huggy-pr-agent@v1
+        if: steps.check_repo.outputs.same_repo == 'true'
         with:
           mode: comment
           api_key: ${{ secrets.OPENCODE_GO_KEY }}
