@@ -1,0 +1,77 @@
+name: Huggy
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+jobs:
+  review:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write # required by GitHub GraphQL resolveReviewThread
+      pull-requests: write
+    concurrency:
+      group: huggy-review-${{ github.event_name }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: tripplen23/huggy-pr-agent@v1
+        with:
+          mode: review
+          api_key: ${{ secrets.OPENCODE_GO_KEY }}
+
+  command:
+    if: >-
+      ((github.event_name == 'pull_request_review_comment' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request)) &&
+      github.event.comment.user.type != 'Bot' &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+      (contains(github.event.comment.body, '@huggy') ||
+       contains(github.event.comment.body, '@pi') ||
+       startsWith(github.event.comment.body, '/huggy') ||
+       startsWith(github.event.comment.body, '/pi') ||
+       startsWith(github.event.comment.body, '/fix') ||
+       startsWith(github.event.comment.body, '/review') ||
+       startsWith(github.event.comment.body, '/describe') ||
+       startsWith(github.event.comment.body, '/improve') ||
+       startsWith(github.event.comment.body, '/ask'))
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    concurrency:
+      group: huggy-cmd-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Verify same-repo PR
+        id: check_repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+        run: |
+          HEAD_REPO="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.repo.full_name // ""')"
+          if [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then
+            echo "same_repo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping fork PR (${HEAD_REPO})"
+            echo "same_repo=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check_repo.outputs.same_repo == 'true'
+      - uses: tripplen23/huggy-pr-agent@v1
+        if: steps.check_repo.outputs.same_repo == 'true'
+        with:
+          mode: comment
+          api_key: ${{ secrets.OPENCODE_GO_KEY }}
+          setup_cmd: ""
+          verify_cmd: "cargo test"
+          guarded_paths: ".github Cargo.toml Cargo.lock LICENSE-MIT LICENSE-APACHE scripts"
