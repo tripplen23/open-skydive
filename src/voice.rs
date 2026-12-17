@@ -274,13 +274,13 @@ fn segmenter(
     let mut scanned = 0usize;
     let mut first_voice: Option<usize> = None;
     let mut last_voice: Option<usize> = None;
+    let mut seg_live = false;
     // Live call: microphone audio held back while the model's voice plays
     // (it would hear itself through the speakers and cut itself off).
     let mut held: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
     let hold_max = rate * 3;
 
-    let send = |p: Phrase| {
-        let during_live = shared.live.load(Ordering::SeqCst);
+    let send = |p: Phrase, during_live: bool| {
         shared.phrases_in_flight.fetch_add(1, Ordering::SeqCst);
         if out.send(QueuedPhrase { phrase: p, during_live }).is_err() {
             shared.phrases_in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -298,6 +298,9 @@ fn segmenter(
     loop {
         std::thread::sleep(TICK);
         let recording = buf.recording.load(Ordering::SeqCst);
+        if shared.live.load(Ordering::SeqCst) {
+            seg_live = true;
+        }
         let before = audio.len();
         {
             let mut s = buf.samples.lock();
@@ -433,11 +436,11 @@ fn segmenter(
             false
         };
         if cut {
+            let during_live = seg_live || shared.live.load(Ordering::SeqCst);
             if voiced {
                 match stream.take() {
                     Some((mut st, _, _)) => {
                         st.end();
-                        let during_live = shared.live.load(Ordering::SeqCst);
                         // Counted as in flight until its text is sent.
                         shared.phrases_in_flight.fetch_add(1, Ordering::SeqCst);
                         finishing.push(Finishing {
@@ -446,7 +449,9 @@ fn segmenter(
                             during_live,
                         });
                     }
-                    None if recognizer.is_none() => send(Phrase::Audio(audio[seg_start..len].to_vec(), rate as u32)),
+                    None if recognizer.is_none() => {
+                        send(Phrase::Audio(audio[seg_start..len].to_vec(), rate as u32), during_live)
+                    }
                     None => {}
                 }
             }
@@ -455,6 +460,7 @@ fn segmenter(
             set_partial("");
             seg_start = len;
             first_voice = None;
+            seg_live = false;
             shared.user_speaking.store(false, Ordering::SeqCst);
         }
 
