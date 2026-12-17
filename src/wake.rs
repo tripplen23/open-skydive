@@ -484,24 +484,24 @@ fn watcher_loop(
     triggered: Arc<Mutex<Option<(u64, String)>>>,
     failed_key: Arc<Mutex<Option<ConfigKey>>>,
 ) {
+    let fail = |msg: String| {
+        if generation.load(Ordering::SeqCst) == my_gen {
+            shared.push_feed(crate::shared::FeedKind::Error, msg);
+            *failed_key.lock() = Some(key.clone());
+            active.store(false, Ordering::SeqCst);
+            shared.repaint();
+        }
+    };
     if let Err(e) = system::authorize() {
         log::warn!("wake word speech authorization failed: {e:#}");
-        shared.push_feed(
-            crate::shared::FeedKind::Error,
-            format!("Wake word: {e:#}"),
-        );
-        *failed_key.lock() = Some(key);
-        active.store(false, Ordering::SeqCst);
-        shared.repaint();
+        fail(format!("Wake word: {e:#}"));
         return;
     }
     let recognizer = match system::Recognizer::new(cfg.language.as_deref()) {
         Ok(r) => r,
         Err(e) => {
             log::warn!("wake word recognizer init failed: {e:#}");
-            *failed_key.lock() = Some(key);
-            active.store(false, Ordering::SeqCst);
-            shared.repaint();
+            fail(format!("Wake word: {e:#}"));
             return;
         }
     };
@@ -509,13 +509,7 @@ fn watcher_loop(
     // audio is never streamed to Apple's servers.
     if !recognizer.supports_on_device() {
         log::warn!("wake word disabled: on-device speech recognition is not available for this locale");
-        shared.push_feed(
-            crate::shared::FeedKind::Error,
-            "Wake word requires on-device Speech Recognition for your locale (download offline dictation in macOS Keyboard settings).",
-        );
-        *failed_key.lock() = Some(key);
-        active.store(false, Ordering::SeqCst);
-        shared.repaint();
+        fail("Wake word requires on-device Speech Recognition for your locale (download offline dictation in macOS Keyboard settings).".into());
         return;
     }
     let rate = buf.rate.load(Ordering::SeqCst).max(8000);

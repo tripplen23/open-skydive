@@ -422,7 +422,10 @@ impl eframe::App for App {
                     Err(e) => self.shared.push_feed(FeedKind::Error, format!("Microphone: {e:#}")),
                 }
             }
-            if ok && !trailing.is_empty() {
+            if ok
+                && !trailing.is_empty()
+                && !crate::intent::handle(&self.shared, &self.agent, &trailing)
+            {
                 let _ = self.agent.send(AgentCmd::Message(trailing));
             }
         }
