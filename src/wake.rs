@@ -88,9 +88,16 @@ pub fn parse_aliases(wake_name: &str) -> Vec<Vec<String>> {
         .filter(|words| !words.is_empty())
         .collect();
     if aliases.is_empty() {
-        aliases.push(vec!["skydive".into()]);
         aliases.push(vec!["sky".into(), "dive".into()]);
+        aliases.push(vec!["skydive".into()]);
     }
+    // Longest-first so overlapping aliases like "sky, sky dive" always match
+    // the fuller phrase before a shorter prefix.
+    aliases.sort_by(|a, b| {
+        b.len()
+            .cmp(&a.len())
+            .then_with(|| b.concat().len().cmp(&a.concat().len()))
+    });
     aliases
 }
 
@@ -131,7 +138,8 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 /// Fuzzy match after an explicit wake prefix ("hey", "hello", "ok") so minor
-/// on-device ASR slips (e.g. "sky life" / "sky day" for "skydive") still wake.
+/// on-device ASR slips (e.g. "sky life" / "jarv is") still wake. Scans all
+/// candidate spans and returns the closest match (longest span on ties).
 fn fuzzy_alias_end(words: &[(String, usize)], start: usize, alias: &[String]) -> Option<usize> {
     let target: String = alias.concat();
     let tlen = target.chars().count();
@@ -142,6 +150,7 @@ fn fuzzy_alias_end(words: &[(String, usize)], start: usize, alias: &[String]) ->
     };
     let first = target.chars().next()?;
     let max_span = (alias.len() + 1).min(words.len().saturating_sub(start));
+    let mut best: Option<(usize, usize)> = None;
     for span in 1..=max_span {
         let cand: String = words[start..start + span]
             .iter()
@@ -150,11 +159,19 @@ fn fuzzy_alias_end(words: &[(String, usize)], start: usize, alias: &[String]) ->
         if cand.chars().next() != Some(first) {
             continue;
         }
-        if edit_distance(&cand, &target) <= max_dist {
-            return Some(start + span - 1);
+        let dist = edit_distance(&cand, &target);
+        if dist <= max_dist {
+            let end = start + span - 1;
+            let better = match best {
+                None => true,
+                Some((best_dist, best_end)) => dist < best_dist || (dist == best_dist && end > best_end),
+            };
+            if better {
+                best = Some((dist, end));
+            }
         }
     }
-    None
+    best.map(|(_, end)| end)
 }
 
 /// If `transcript` contains a wake phrase for `wake_name` (e.g. `"hey skydive"`,
@@ -225,10 +242,6 @@ pub fn match_sleep(transcript: &str, wake_name: &str) -> bool {
     let mut i = 0;
     let mut matched = false;
     while i < words.len() {
-        if SLEEP_FILLER.contains(&words[i].0.as_str()) {
-            i += 1;
-            continue;
-        }
         let mut step = 0usize;
         for prefix in SLEEP_PREFIXES {
             if slice_matches(&words, i, prefix) {
@@ -250,11 +263,16 @@ pub fn match_sleep(transcript: &str, wake_name: &str) -> bool {
                 }
             }
         }
-        if step == 0 {
-            return false;
+        if step > 0 {
+            matched = true;
+            i += step;
+            continue;
         }
-        matched = true;
-        i += step;
+        if SLEEP_FILLER.contains(&words[i].0.as_str()) {
+            i += 1;
+            continue;
+        }
+        return false;
     }
     matched
 }
@@ -341,10 +359,12 @@ impl WakeWatcher {
             return;
         }
         self.stop();
+        // Clear any prior failure *before* spawning the new worker so an
+        // immediate failure recorded by the worker is never erased.
+        *self.failed_key.lock() = None;
         match self.start(shared, cfg, key.clone()) {
             Ok(()) => {
                 self.config_key = Some(key);
-                *self.failed_key.lock() = None;
             }
             Err(e) => {
                 log::warn!("wake word standby unavailable: {e:#}");
@@ -630,6 +650,8 @@ mod tests {
         assert_eq!(match_wake("Skydive sleep", "skydive"), None);
         assert_eq!(match_wake("Hey sky life", "skydive, sky dive"), Some(String::new()));
         assert_eq!(match_wake("Hello, sky life", "skydive, sky dive"), Some(String::new()));
+        assert_eq!(match_wake("hey jarv is open Safari", "jarvis"), Some("open Safari".into()));
+        assert_eq!(match_wake("hey sky dive, open Safari", "sky, sky dive"), Some("open Safari".into()));
         assert_eq!(match_wake("I like skydiving", "skydive"), None);
         assert_eq!(match_wake("hey siri", "skydive"), None);
     }
@@ -643,6 +665,8 @@ mod tests {
         assert!(match_sleep("bye huggy!", "huggy"));
         assert!(match_sleep("Stop Skydive. Stop Skydive.", "skydive"));
         assert!(match_sleep("Now we go to sleep, skydive.", "skydive"));
+        assert!(match_sleep("stop sky dive", "sky, sky dive"));
+        assert!(match_sleep("hey stop", "hey"));
         assert!(!match_sleep("Search the web for good night skydive", "skydive"));
         assert!(!match_sleep("I need more sleep tonight", "skydive"));
         assert!(!match_sleep("stop the music", "skydive"));

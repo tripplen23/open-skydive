@@ -552,8 +552,13 @@ fn transcriber(
             });
         }
     }
+    let mut sleeping = false;
     for phrase in rx.iter() {
         let _done = InFlight(&shared);
+        if sleeping {
+            continue;
+        }
+        let was_live = shared.live.load(Ordering::SeqCst);
         let result = match phrase {
             Phrase::Text(t) => Ok(t),
             Phrase::Audio(seg, rate) => match cfg.engine {
@@ -561,8 +566,9 @@ fn transcriber(
                 SpeechEngine::Api => transcribe(&http, &cfg, &seg, rate),
             },
         };
-        // In a live session the model hears the audio itself.
-        if shared.live.load(Ordering::SeqCst) {
+        // In a live session the model hears the audio itself; also drop
+        // phrases captured during a live call that ended via sleep word.
+        if was_live || shared.live.load(Ordering::SeqCst) || shared.ui.lock().mic_off {
             continue;
         }
         match result {
@@ -587,30 +593,11 @@ fn transcriber(
                 } else {
                     t
                 };
-                // The user talked over the agent: stop speaking. A bare
-                // "stop"/"wait" only meant "be quiet": don't send it on.
+                // The user talked over the agent: stop speaking. Check sleep
+                // phrases *before* the bare "be quiet" barge-in shortcut so
+                // "stop skydive" while TTS finishes still puts the mic to sleep.
                 let was_speaking = crate::speech::is_speaking();
                 crate::speech::stop();
-                let idle = !shared.running.load(Ordering::SeqCst) && !shared.chatting.load(Ordering::SeqCst);
-                if (was_speaking || barged)
-                    && idle
-                    && matches!(
-                        crate::intent::classify(&t, false, false),
-                        Some(crate::intent::Intent::Stop | crate::intent::Intent::Pause)
-                    )
-                {
-                    continue;
-                }
-                {
-                    let mut ui = shared.ui.lock();
-                    if !ui.live_transcript.is_empty() {
-                        ui.live_transcript.push(' ');
-                    }
-                    ui.live_transcript.push_str(&t);
-                }
-                // Sleep phrase ("sleep <name>", "stop <name>", "bye <name>"):
-                // turn off the microphone, cancel active work/chat, and discard
-                // any phrases already queued behind it.
                 let (wake_enabled, wake_name) = {
                     let v = &shared.config.read().voice;
                     (v.wake_word_enabled, v.wake_name.clone())
@@ -632,16 +619,27 @@ fn transcriber(
                     };
                     shared.push_feed(crate::shared::FeedKind::System, msg);
                     shared.repaint();
-                    // Discard phrases queued in this ended session so they cannot
-                    // start a new agent turn after sleep.
-                    for _ in rx.try_iter() {
-                        let _ = shared.phrases_in_flight.try_update(
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                            |n| Some(n.saturating_sub(1)),
-                        );
+                    // Stay in discard-only mode until the producer closes `rx`
+                    // so every queued/concurrent phrase still runs `InFlight::drop`.
+                    sleeping = true;
+                    continue;
+                }
+                let idle = !shared.running.load(Ordering::SeqCst) && !shared.chatting.load(Ordering::SeqCst);
+                if (was_speaking || barged)
+                    && idle
+                    && matches!(
+                        crate::intent::classify(&t, false, false),
+                        Some(crate::intent::Intent::Stop | crate::intent::Intent::Pause)
+                    )
+                {
+                    continue;
+                }
+                {
+                    let mut ui = shared.ui.lock();
+                    if !ui.live_transcript.is_empty() {
+                        ui.live_transcript.push(' ');
                     }
-                    break;
+                    ui.live_transcript.push_str(&t);
                 }
                 // "stop", "wait", "go ahead"… act at once, without the model.
                 if crate::intent::handle(&shared, &agent, &t) {
