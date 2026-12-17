@@ -356,6 +356,11 @@ impl WakeWatcher {
         if self.is_active() && self.config_key.as_ref() == Some(&key) {
             return;
         }
+        // Preserve an unconsumed trigger published for the current generation
+        // until the UI consumes it on the next frame.
+        if self.config_key.as_ref() == Some(&key) && self.triggered.lock().is_some() {
+            return;
+        }
         // If a previous worker exited on failure for this exact config, stop
         // the mic stream and do not retry until the user changes config.
         if self.failed_key.lock().as_ref() == Some(&key) {
@@ -585,7 +590,7 @@ fn watcher_loop(
                     fail("Wake word stopped: on-device Speech Recognition is no longer available.".into());
                     return;
                 }
-                match system::Stream::start(&recognizer, rate) {
+                match system::Stream::start_on_device(&recognizer, rate) {
                     Ok(st) => {
                         log::debug!("wake-word: voice detected (rms={level:.4})");
                         if !preroll.is_empty() {
@@ -620,10 +625,9 @@ fn watcher_loop(
             let partial = st.partial();
             if partial != last_partial {
                 last_partial = partial.clone();
-                log::debug!("wake-word heard: {partial:?}");
                 if let Some(tail) = match_wake(&partial, &cfg.wake_name) {
                     if generation.load(Ordering::SeqCst) == my_gen {
-                        log::info!("wake word detected ({:?})", partial);
+                        log::info!("wake word detected");
                         *triggered.lock() = Some((my_gen, tail));
                         active.store(false, Ordering::SeqCst);
                         shared.repaint();

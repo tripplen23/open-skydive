@@ -219,7 +219,7 @@ impl Agent {
                                 let v = &self.shared.config.read().voice;
                                 (v.wake_word_enabled, v.wake_name.clone())
                             };
-                            if crate::wake::match_sleep(t.trim(), &wake_name) {
+                            if wake_enabled && crate::wake::match_sleep(t.trim(), &wake_name) {
                                 log::info!("live: sleep word heard ({:?})", t.trim());
                                 let can_wake = cfg!(target_os = "macos")
                                     && wake_enabled
