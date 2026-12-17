@@ -609,21 +609,39 @@ fn transcriber(
                     ui.live_transcript.push_str(&t);
                 }
                 // Sleep phrase ("sleep <name>", "stop <name>", "bye <name>"):
-                // turn off the microphone and return to wake-word standby.
-                if crate::wake::match_sleep(&t, &cfg.wake_name) {
+                // turn off the microphone, cancel active work/chat, and discard
+                // any phrases already queued behind it.
+                let (wake_enabled, wake_name) = {
+                    let v = &shared.config.read().voice;
+                    (v.wake_word_enabled, v.wake_name.clone())
+                };
+                if crate::wake::match_sleep(&t, &wake_name) {
                     log::info!("sleep word heard: {t:?}");
-                    if shared.running.load(Ordering::SeqCst) {
+                    if shared.running.load(Ordering::SeqCst)
+                        || shared.chatting.load(Ordering::SeqCst)
+                    {
                         shared.request_stop();
                         let _ = agent.send(AgentCmd::Stop);
                     }
                     shared.ui.lock().mic_off = true;
-                    let name = crate::wake::primary_name(&cfg.wake_name);
-                    shared.push_feed(
-                        crate::shared::FeedKind::System,
-                        format!("Sleeping — say \"hey {name}\" to wake."),
-                    );
+                    let msg = if wake_enabled {
+                        let name = crate::wake::primary_name(&wake_name);
+                        format!("Sleeping — say \"hey {name}\" to wake.")
+                    } else {
+                        "Microphone off.".into()
+                    };
+                    shared.push_feed(crate::shared::FeedKind::System, msg);
                     shared.repaint();
-                    continue;
+                    // Discard phrases queued in this ended session so they cannot
+                    // start a new agent turn after sleep.
+                    for _ in rx.try_iter() {
+                        let _ = shared.phrases_in_flight.try_update(
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                            |n| Some(n.saturating_sub(1)),
+                        );
+                    }
+                    break;
                 }
                 // "stop", "wait", "go ahead"… act at once, without the model.
                 if crate::intent::handle(&shared, &agent, &t) {
@@ -716,6 +734,12 @@ pub(crate) mod system {
                 recognizer.setQueue(&NSOperationQueue::new());
                 Ok(Self(recognizer))
             }
+        }
+
+        /// Whether Apple's on-device model is available for this locale.
+        pub fn supports_on_device(&self) -> bool {
+            // SAFETY: plain read-only ObjC property getter on an owned recognizer.
+            unsafe { self.0.supportsOnDeviceRecognition() }
         }
     }
 
@@ -959,6 +983,9 @@ pub(crate) mod system {
     impl Recognizer {
         pub fn new(_: Option<&str>) -> Result<Self> {
             bail!("on-device speech is only available on macOS")
+        }
+        pub fn supports_on_device(&self) -> bool {
+            false
         }
     }
     pub struct Stream;

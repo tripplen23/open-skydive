@@ -522,7 +522,7 @@ impl Agent {
             self.history.push(Message::User(parts));
 
             let active_skills = skills::active(&cfg.skills);
-            let mut system = self.system_prompt(cfg, &brain_cfg, use_eyes);
+            let mut system = self.system_prompt(cfg, &brain_cfg, use_eyes, false);
             system.push_str(&extensions_prompt(&active_skills, false));
             let mut specs = tools::specs();
             specs.extend(extension_specs(&active_skills));
@@ -835,7 +835,7 @@ impl Agent {
         text
     }
 
-    fn system_prompt(&self, cfg: &Config, m: &ModelConfig, text_only: bool) -> String {
+    fn system_prompt(&self, cfg: &Config, m: &ModelConfig, text_only: bool, live: bool) -> String {
         let (sw, sh) = self.ctl.as_ref().map(|c| c.screen_size()).unwrap_or((1440, 900));
         let (w, h) = self.frame_size;
         let os = std::env::consts::OS;
@@ -878,14 +878,12 @@ impl Agent {
                a call.\n\
              - When the user wants to learn how to do something or asks where something is, \
                show them: use annotate (circle, arrow, box, spotlight or text, with a short \
-               label) to point on screen instead of clicking, and explain with say.\n\
+               label) to point on screen instead of clicking, and {explain_guidance}.\n\
              - Before anything that sends a message/email/post, submits a form or payment, \
                makes a purchase, shares, or permanently deletes, set \"sensitive\": true and a \
                short \"reason\"; the user gets a few seconds to review.\n\
-             - Use say for answers and things the user should read; keep it short. Use \
-               ask_user only if you truly cannot continue without an answer.\n\
-             - Call done with a one-sentence summary when the task is complete. If the request \
-               was a question, answer with say and then call done.\n\
+             - {reply_guidance}\n\
+             - Call done with a one-sentence summary when the task is complete. {question_guidance}\n\
              - Open Skydive's own control bar and overlay are not visible in the frames.\n\
              - Overlay colours can be changed with set_overlay_style when the user asks.\n\
              - For fast, repetitive visual reactions (games, \"click X whenever it appears\", \
@@ -895,6 +893,17 @@ impl Agent {
              Mouse speed setting: {:?}. Today is {}.",
             cfg.behavior.mouse_speed,
             chrono::Local::now().format("%A %Y-%m-%d"),
+            explain_guidance = if live { "explain aloud" } else { "explain with say" },
+            reply_guidance = if live {
+                "Speak answers directly in audio; keep them short. Use ask_user only if you truly cannot continue without an answer."
+            } else {
+                "Use say for answers and things the user should read; keep it short. Use ask_user only if you truly cannot continue without an answer."
+            },
+            question_guidance = if live {
+                "If the request was a question, answer aloud and then call done."
+            } else {
+                "If the request was a question, answer with say and then call done."
+            },
         )
     }
 

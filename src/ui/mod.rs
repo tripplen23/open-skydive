@@ -407,18 +407,23 @@ impl eframe::App for App {
             self.voice.stop();
         }
         // Hands-free wake word ("hey <name>") wakes the microphone while idle.
-        if let Some(trailing) = self.wake.take_trigger() {
+        if self.shared.config.read().voice.wake_word_enabled
+            && let Some(trailing) = self.wake.take_trigger()
+        {
             self.wake.stop();
             self.shared.voice_to_chat.store(false, Ordering::SeqCst);
-            if !self.voice.is_listening() {
-                if let Err(e) = self.voice.start() {
-                    self.shared.push_feed(FeedKind::Error, format!("Microphone: {e:#}"));
-                } else {
-                    self.warm_feed();
-                    if !trailing.is_empty() {
-                        let _ = self.agent.send(AgentCmd::Message(trailing));
+            let mut ok = self.voice.is_listening();
+            if !ok {
+                match self.voice.start() {
+                    Ok(()) => {
+                        self.warm_feed();
+                        ok = true;
                     }
+                    Err(e) => self.shared.push_feed(FeedKind::Error, format!("Microphone: {e:#}")),
                 }
+            }
+            if ok && !trailing.is_empty() {
+                let _ = self.agent.send(AgentCmd::Message(trailing));
             }
         }
         if self.snapshot.is_none() {

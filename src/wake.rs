@@ -12,12 +12,15 @@ use anyhow::{Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(60);
 const SILENCE_RESET: Duration = Duration::from_millis(1600);
 const MAX_STREAM_SECS: f32 = 6.0;
+/// Cap standby mic buffer (~2 s at 48 kHz) so samples never accumulate
+/// unbounded while waiting on authorization or after worker exit.
+const MAX_BUF_SAMPLES: usize = 96_000;
 
 const WAKE_PREFIXES: &[&[&str]] = &[
     &["hey"],
@@ -206,34 +209,57 @@ pub fn match_wake(transcript: &str, wake_name: &str) -> Option<String> {
     None
 }
 
-/// Returns `true` if `transcript` contains a sleep/stop phrase addressed to
-/// `wake_name` (e.g. `"sleep skydive"`, `"stop jarvis"`, `"jarvis go to sleep"`).
+const SLEEP_FILLER: &[&str] = &["ok", "okay", "hey", "please", "now", "we"];
+
+/// Returns `true` if `transcript` is a sleep/stop command addressed to
+/// `wake_name` (e.g. `"sleep skydive"`, `"Stop Skydive. Stop Skydive."`,
+/// `"Jarvis, go to sleep"`). Requires the whole utterance (ignoring optional
+/// polite filler) to be sleep command(s) so ordinary sentences like
+/// `"Search for good night skydive"` do not hang up.
 pub fn match_sleep(transcript: &str, wake_name: &str) -> bool {
     let words = tokenize(transcript);
     if words.len() < 2 {
         return false;
     }
     let aliases = parse_aliases(wake_name);
-    for i in 0..words.len() {
+    let mut i = 0;
+    let mut matched = false;
+    while i < words.len() {
+        if SLEEP_FILLER.contains(&words[i].0.as_str()) {
+            i += 1;
+            continue;
+        }
+        let mut step = 0usize;
         for prefix in SLEEP_PREFIXES {
             if slice_matches(&words, i, prefix) {
                 let after = i + prefix.len();
-                if aliases.iter().any(|a| alias_matches(&words, after, a)) {
-                    return true;
+                if let Some(a) = aliases.iter().find(|a| alias_matches(&words, after, a)) {
+                    step = prefix.len() + a.len();
+                    break;
                 }
             }
         }
-        for alias in &aliases {
-            if alias_matches(&words, i, alias) {
-                let after = i + alias.len();
-                if SLEEP_SUFFIXES.iter().any(|s| slice_matches(&words, after, s)) {
-                    return true;
+        if step == 0 {
+            for alias in &aliases {
+                if alias_matches(&words, i, alias) {
+                    let after = i + alias.len();
+                    if let Some(s) = SLEEP_SUFFIXES.iter().find(|s| slice_matches(&words, after, s)) {
+                        step = alias.len() + s.len();
+                        break;
+                    }
                 }
             }
         }
+        if step == 0 {
+            return false;
+        }
+        matched = true;
+        i += step;
     }
-    false
+    matched
 }
+
+type ConfigKey = (String, Option<String>, u32);
 
 struct Buf {
     samples: Mutex<Vec<f32>>,
@@ -244,9 +270,10 @@ struct Buf {
 pub struct WakeWatcher {
     stream: Option<cpal::Stream>,
     active: Arc<AtomicBool>,
-    triggered: Arc<Mutex<Option<String>>>,
-    failed_at: Arc<Mutex<Option<Instant>>>,
-    config_key: Option<(String, Option<String>, u32)>,
+    generation: Arc<AtomicU64>,
+    triggered: Arc<Mutex<Option<(u64, String)>>>,
+    failed_key: Arc<Mutex<Option<ConfigKey>>>,
+    config_key: Option<ConfigKey>,
 }
 
 impl WakeWatcher {
@@ -254,8 +281,9 @@ impl WakeWatcher {
         Self {
             stream: None,
             active: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
             triggered: Arc::new(Mutex::new(None)),
-            failed_at: Arc::new(Mutex::new(None)),
+            failed_key: Arc::new(Mutex::new(None)),
             config_key: None,
         }
     }
@@ -265,11 +293,18 @@ impl WakeWatcher {
     }
 
     pub fn take_trigger(&self) -> Option<String> {
-        self.triggered.lock().take()
+        let cur = self.generation.load(Ordering::SeqCst);
+        let mut slot = self.triggered.lock();
+        match slot.take() {
+            Some((g, tail)) if g == cur => Some(tail),
+            _ => None,
+        }
     }
 
     pub fn stop(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.active.store(false, Ordering::SeqCst);
+        self.triggered.lock().take();
         if let Some(s) = self.stream.take() {
             let _ = s.pause();
             drop(s);
@@ -279,14 +314,17 @@ impl WakeWatcher {
 
     pub fn sync(&mut self, shared: &Arc<Shared>, main_listening: bool) {
         let cfg = shared.config.read().voice.clone();
-        let want = cfg.enabled && cfg.wake_word_enabled && !main_listening;
+        let want = cfg!(target_os = "macos") && cfg.enabled && cfg.wake_word_enabled && !main_listening;
         if !want {
             if self.stream.is_some() {
                 self.stop();
             }
+            if !cfg.wake_word_enabled {
+                *self.failed_key.lock() = None;
+            }
             return;
         }
-        let key = (
+        let key: ConfigKey = (
             cfg.wake_name.clone(),
             cfg.language.clone(),
             cfg.silence_threshold.to_bits(),
@@ -294,28 +332,28 @@ impl WakeWatcher {
         if self.is_active() && self.config_key.as_ref() == Some(&key) {
             return;
         }
-        // Back off briefly if microphone/speech init just failed.
-        if self
-            .failed_at
-            .lock()
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
-        {
+        // If a previous worker exited on failure for this exact config, stop
+        // the mic stream and do not retry until the user changes config.
+        if self.failed_key.lock().as_ref() == Some(&key) {
+            if self.stream.is_some() {
+                self.stop();
+            }
             return;
         }
         self.stop();
-        match self.start(shared, cfg) {
+        match self.start(shared, cfg, key.clone()) {
             Ok(()) => {
                 self.config_key = Some(key);
-                *self.failed_at.lock() = None;
+                *self.failed_key.lock() = None;
             }
             Err(e) => {
                 log::warn!("wake word standby unavailable: {e:#}");
-                *self.failed_at.lock() = Some(Instant::now());
+                *self.failed_key.lock() = Some(key);
             }
         }
     }
 
-    fn start(&mut self, shared: &Arc<Shared>, cfg: VoiceConfig) -> Result<()> {
+    fn start(&mut self, shared: &Arc<Shared>, cfg: VoiceConfig, key: ConfigKey) -> Result<()> {
         let host = cpal::default_host();
         let device = host
             .default_input_device()
@@ -361,6 +399,7 @@ impl WakeWatcher {
         };
         stream.play()?;
 
+        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let active = Arc::new(AtomicBool::new(true));
         self.active = active.clone();
         self.stream = Some(stream);
@@ -368,11 +407,12 @@ impl WakeWatcher {
 
         let name = primary_name(&cfg.wake_name);
         let shared = shared.clone();
+        let generation = self.generation.clone();
         let triggered = self.triggered.clone();
-        let failed_at = self.failed_at.clone();
+        let failed_key = self.failed_key.clone();
         std::thread::Builder::new()
             .name("wake-word".into())
-            .spawn(move || watcher_loop(shared, cfg, buf, active, triggered, failed_at))?;
+            .spawn(move || watcher_loop(shared, cfg, key, buf, active, generation, my_gen, triggered, failed_key))?;
 
         log::info!("wake word standby on (say \"hey {name}\" to wake)");
         Ok(())
@@ -389,6 +429,10 @@ fn push_mono(buf: &Buf, data: impl Iterator<Item = f32>, channels: usize) {
             s.push(acc / ch as f32);
             acc = 0.0;
         }
+    }
+    if s.len() > MAX_BUF_SAMPLES {
+        let drop_n = s.len() - MAX_BUF_SAMPLES;
+        s.drain(..drop_n);
     }
 }
 
@@ -412,10 +456,13 @@ fn boost_for_asr(samples: &[f32]) -> Vec<f32> {
 fn watcher_loop(
     shared: Arc<Shared>,
     cfg: VoiceConfig,
+    key: ConfigKey,
     buf: Arc<Buf>,
     active: Arc<AtomicBool>,
-    triggered: Arc<Mutex<Option<String>>>,
-    failed_at: Arc<Mutex<Option<Instant>>>,
+    generation: Arc<AtomicU64>,
+    my_gen: u64,
+    triggered: Arc<Mutex<Option<(u64, String)>>>,
+    failed_key: Arc<Mutex<Option<ConfigKey>>>,
 ) {
     if let Err(e) = system::authorize() {
         log::warn!("wake word speech authorization failed: {e:#}");
@@ -423,19 +470,34 @@ fn watcher_loop(
             crate::shared::FeedKind::Error,
             format!("Wake word: {e:#}"),
         );
-        *failed_at.lock() = Some(Instant::now());
+        *failed_key.lock() = Some(key);
         active.store(false, Ordering::SeqCst);
+        shared.repaint();
         return;
     }
     let recognizer = match system::Recognizer::new(cfg.language.as_deref()) {
         Ok(r) => r,
         Err(e) => {
             log::warn!("wake word recognizer init failed: {e:#}");
-            *failed_at.lock() = Some(Instant::now());
+            *failed_key.lock() = Some(key);
             active.store(false, Ordering::SeqCst);
+            shared.repaint();
             return;
         }
     };
+    // Enforce on-device-only recognition for always-on standby so idle room
+    // audio is never streamed to Apple's servers.
+    if !recognizer.supports_on_device() {
+        log::warn!("wake word disabled: on-device speech recognition is not available for this locale");
+        shared.push_feed(
+            crate::shared::FeedKind::Error,
+            "Wake word requires on-device Speech Recognition for your locale (download offline dictation in macOS Keyboard settings).",
+        );
+        *failed_key.lock() = Some(key);
+        active.store(false, Ordering::SeqCst);
+        shared.repaint();
+        return;
+    }
     let rate = buf.rate.load(Ordering::SeqCst).max(8000);
     // Keep 0.25 s of rolling preroll so the first syllable ("hey") is not clipped.
     // Feed in 2048-frame chunks so AVAudioPCMBuffer stays well under CoreAudio limits.
@@ -530,10 +592,12 @@ fn watcher_loop(
                 last_partial = partial.clone();
                 log::debug!("wake-word heard: {partial:?}");
                 if let Some(tail) = match_wake(&partial, &cfg.wake_name) {
-                    log::info!("wake word detected ({:?})", partial);
-                    *triggered.lock() = Some(tail);
-                    active.store(false, Ordering::SeqCst);
-                    shared.repaint();
+                    if generation.load(Ordering::SeqCst) == my_gen {
+                        log::info!("wake word detected ({:?})", partial);
+                        *triggered.lock() = Some((my_gen, tail));
+                        active.store(false, Ordering::SeqCst);
+                        shared.repaint();
+                    }
                     return;
                 }
             }
@@ -577,6 +641,9 @@ mod tests {
         assert!(match_sleep("Jarvis, go to sleep", "jarvis"));
         assert!(match_sleep("good night jarvis", "jarvis"));
         assert!(match_sleep("bye huggy!", "huggy"));
+        assert!(match_sleep("Stop Skydive. Stop Skydive.", "skydive"));
+        assert!(match_sleep("Now we go to sleep, skydive.", "skydive"));
+        assert!(!match_sleep("Search the web for good night skydive", "skydive"));
         assert!(!match_sleep("I need more sleep tonight", "skydive"));
         assert!(!match_sleep("stop the music", "skydive"));
     }

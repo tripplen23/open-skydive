@@ -99,7 +99,7 @@ impl Agent {
             RealtimeProvider::OpenAi => CoordinateSpace::Image,
         };
         self.sync_extensions(&cfg);
-        let mut system = self.system_prompt(&cfg, &cfg.model, false);
+        let mut system = self.system_prompt(&cfg, &cfg.model, false, true);
         system.push_str(LIVE_PROMPT);
         let active_skills = crate::skills::active(&cfg.skills);
         system.push_str(&super::extensions_prompt(&active_skills, false));
@@ -215,14 +215,19 @@ impl Agent {
                             self.shared.ui.lock().live_partial.clear();
                             self.shared.push_feed(FeedKind::User, t.trim().to_string());
                             self.log("user", t.trim());
-                            let wake_name = self.shared.config.read().voice.wake_name.clone();
+                            let (wake_enabled, wake_name) = {
+                                let v = &self.shared.config.read().voice;
+                                (v.wake_word_enabled, v.wake_name.clone())
+                            };
                             if crate::wake::match_sleep(t.trim(), &wake_name) {
                                 log::info!("live: sleep word heard ({:?})", t.trim());
-                                let name = crate::wake::primary_name(&wake_name);
-                                self.shared.push_feed(
-                                    FeedKind::System,
-                                    format!("Sleeping — say \"hey {name}\" to wake."),
-                                );
+                                let msg = if wake_enabled {
+                                    let name = crate::wake::primary_name(&wake_name);
+                                    format!("Sleeping — say \"hey {name}\" to wake.")
+                                } else {
+                                    "Microphone off.".into()
+                                };
+                                self.shared.push_feed(FeedKind::System, msg);
                                 self.shared.ui.lock().mic_off = true;
                                 hung_up = true;
                                 break;
