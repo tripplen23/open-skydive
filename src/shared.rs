@@ -190,8 +190,8 @@ pub struct Shared {
     pub mic_tap: Mutex<Option<MicTap>>,
     /// A live realtime-model session is running.
     pub live: AtomicBool,
-    /// Bumped whenever the microphone stops or sleeps, so in-flight
-    /// transcriptions from an ended voice session are dropped.
+    /// Bumped whenever a sleep word ends a voice session, so queued or
+    /// in-flight transcriptions from that session are dropped.
     pub sleep_epoch: std::sync::atomic::AtomicU64,
     /// Where the agent last put the cursor (screen points).
     pub agent_x: AtomicI32,

@@ -407,7 +407,8 @@ impl eframe::App for App {
             self.voice.stop();
         }
         // Hands-free wake word ("hey <name>") wakes the microphone while idle.
-        if self.shared.config.read().voice.wake_word_enabled
+        let wake_on = self.shared.config.read().voice.wake_word_enabled;
+        if wake_on
             && let Some(trailing) = self.wake.take_trigger()
         {
             self.wake.stop();
