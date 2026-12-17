@@ -137,15 +137,21 @@ impl Voice {
         self.stream = Some(stream);
         self.buf.recording.store(true, Ordering::SeqCst);
 
+        // With a realtime model set up, the microphone opens a live call:
+        // audio and screen video stream straight to the model.
+        let rt = self.shared.config.read().realtime.clone();
+        let live_session = rt.enabled && rt.api_key().is_some();
+        let session_id = self.shared.voice_session_id.fetch_add(1, Ordering::SeqCst) + 1;
+
         // Segmenter → transcriber pipeline. Phrases are transcribed in order
         // on one thread so they reach the agent in the order spoken.
-        let (seg_tx, seg_rx) = crossbeam_channel::unbounded::<Phrase>();
+        let (seg_tx, seg_rx) = crossbeam_channel::unbounded::<QueuedPhrase>();
         let shared = self.shared.clone();
         let agent = self.agent.clone();
         let vcfg = cfg.clone();
         std::thread::Builder::new()
             .name("transcriber".into())
-            .spawn(move || transcriber(shared, agent, vcfg, seg_rx))?;
+            .spawn(move || transcriber(shared, agent, vcfg, seg_rx, session_id))?;
         let shared = self.shared.clone();
         let agent = self.agent.clone();
         let buf = self.buf.clone();
@@ -156,11 +162,8 @@ impl Voice {
         if !self.shared.running.load(Ordering::SeqCst) {
             self.shared.set_status(Status::Listening);
         }
-        // With a realtime model set up, the microphone opens a live call:
-        // audio and screen video stream straight to the model.
-        let rt = self.shared.config.read().realtime.clone();
-        log::info!("microphone on (live call: {})", rt.enabled && rt.api_key().is_some());
-        if rt.enabled && rt.api_key().is_some() {
+        log::info!("microphone on (live call: {live_session})");
+        if live_session {
             self.live_requested = true;
             let _ = self.agent.send(AgentCmd::Live(true));
         }
@@ -213,10 +216,17 @@ enum Phrase {
     Text(String),
 }
 
+struct QueuedPhrase {
+    phrase: Phrase,
+    /// True if captured while a realtime live call was active.
+    during_live: bool,
+}
+
 /// A live recognition that has been ended and is waiting for its final text.
 struct Finishing {
     stream: system::Stream,
     since: std::time::Instant,
+    during_live: bool,
 }
 
 fn segmenter(
@@ -224,7 +234,7 @@ fn segmenter(
     agent: Sender<AgentCmd>,
     buf: Arc<Buf>,
     cfg: VoiceConfig,
-    out: Sender<Phrase>,
+    out: Sender<QueuedPhrase>,
 ) {
     let rate = buf.rate.load(Ordering::SeqCst).max(8000) as usize;
     let tick = rate * TICK.as_millis() as usize / 1000;
@@ -264,14 +274,15 @@ fn segmenter(
     let mut scanned = 0usize;
     let mut first_voice: Option<usize> = None;
     let mut last_voice: Option<usize> = None;
+    let mut seg_live = false;
     // Live call: microphone audio held back while the model's voice plays
     // (it would hear itself through the speakers and cut itself off).
     let mut held: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
     let hold_max = rate * 3;
 
-    let send = |p: Phrase| {
+    let send = |p: Phrase, during_live: bool| {
         shared.phrases_in_flight.fetch_add(1, Ordering::SeqCst);
-        if out.send(p).is_err() {
+        if out.send(QueuedPhrase { phrase: p, during_live }).is_err() {
             shared.phrases_in_flight.fetch_sub(1, Ordering::SeqCst);
         }
     };
@@ -287,6 +298,11 @@ fn segmenter(
     loop {
         std::thread::sleep(TICK);
         let recording = buf.recording.load(Ordering::SeqCst);
+        if shared.live.load(Ordering::SeqCst)
+            && (first_voice.is_some_and(|f| f >= seg_start) || stream.is_some())
+        {
+            seg_live = true;
+        }
         let before = audio.len();
         {
             let mut s = buf.samples.lock();
@@ -374,25 +390,33 @@ fn segmenter(
                 if partial != last_partial {
                     last_partial = partial.clone();
                     set_partial(&partial);
-                    // Talking over the agent cuts it off at once.
+                    // Talking over the agent cuts it off at once (including
+                    // two-word sleep phrases like "sleep skydive").
                     if shared.live.load(Ordering::SeqCst) {
-                        if crate::speech::live_audible()
-                            && let Some(mine) = crate::speech::interruption_with(&recent_words(&partial, 8), 3)
-                            && let Some(tap) = &tap
-                        {
-                            log::info!("live barge-in: {mine:?}");
-                            crate::speech::request_live_barge();
-                            // The model gets what the user said since they
-                            // started (and a little echo with it).
-                            // The interruption is in the last moment; older held
-                            // audio is mostly the model's own echo.
-                            let since = stream.as_ref().map_or(0, |(_, _, t)| {
-                                (t.elapsed().as_secs_f32() * rate as f32) as usize + preroll
-                            });
-                            let n = since.min(held.len()).min(rate * 3 / 2);
-                            let words: Vec<f32> = held.iter().skip(held.len() - n).copied().collect();
-                            held.clear();
-                            let _ = tap.try_send((words, rate as u32));
+                        if crate::speech::live_audible() && tap.is_some() {
+                            let recent = recent_words(&partial, 8);
+                            let sleep_barge = {
+                                let v = &shared.config.read().voice;
+                                v.wake_word_enabled
+                                    && crate::wake::match_sleep(&recent_words(&partial, 6), &v.wake_name)
+                            };
+                            let mine = crate::speech::interruption_with(&recent, 3)
+                                .or_else(|| sleep_barge.then_some(recent));
+                            if let (Some(mine), Some(tap)) = (mine, &tap) {
+                                log::info!("live barge-in: {mine:?}");
+                                crate::speech::request_live_barge();
+                                // The model gets what the user said since they
+                                // started (and a little echo with it).
+                                // The interruption is in the last moment; older held
+                                // audio is mostly the model's own echo.
+                                let since = stream.as_ref().map_or(0, |(_, _, t)| {
+                                    (t.elapsed().as_secs_f32() * rate as f32) as usize + preroll
+                                });
+                                let n = since.min(held.len()).min(rate * 3 / 2);
+                                let words: Vec<f32> = held.iter().skip(held.len() - n).copied().collect();
+                                held.clear();
+                                let _ = tap.try_send((words, rate as u32));
+                            }
                         }
                     } else if crate::speech::is_speaking()
                         && let Some(mine) = crate::speech::interruption(&partial)
@@ -422,15 +446,22 @@ fn segmenter(
             false
         };
         if cut {
+            let during_live = seg_live || shared.live.load(Ordering::SeqCst);
             if voiced {
                 match stream.take() {
                     Some((mut st, _, _)) => {
                         st.end();
                         // Counted as in flight until its text is sent.
                         shared.phrases_in_flight.fetch_add(1, Ordering::SeqCst);
-                        finishing.push(Finishing { stream: st, since: std::time::Instant::now() });
+                        finishing.push(Finishing {
+                            stream: st,
+                            since: std::time::Instant::now(),
+                            during_live,
+                        });
                     }
-                    None if recognizer.is_none() => send(Phrase::Audio(audio[seg_start..len].to_vec(), rate as u32)),
+                    None if recognizer.is_none() => {
+                        send(Phrase::Audio(audio[seg_start..len].to_vec(), rate as u32), during_live)
+                    }
                     None => {}
                 }
             }
@@ -439,6 +470,7 @@ fn segmenter(
             set_partial("");
             seg_start = len;
             first_voice = None;
+            seg_live = false;
             shared.user_speaking.store(false, Ordering::SeqCst);
         }
 
@@ -458,9 +490,16 @@ fn segmenter(
             };
             match text {
                 Some(t) => {
-                    finishing.remove(i);
+                    let f = finishing.remove(i);
+                    let during_live = f.during_live || shared.live.load(Ordering::SeqCst);
                     // Already counted when the stream ended.
-                    if out.send(Phrase::Text(t)).is_err() {
+                    if out
+                        .send(QueuedPhrase {
+                            phrase: Phrase::Text(t),
+                            during_live,
+                        })
+                        .is_err()
+                    {
                         shared.phrases_in_flight.fetch_sub(1, Ordering::SeqCst);
                     }
                 }
@@ -524,7 +563,8 @@ fn transcriber(
     shared: Arc<Shared>,
     agent: Sender<AgentCmd>,
     cfg: VoiceConfig,
-    rx: Receiver<Phrase>,
+    rx: Receiver<QueuedPhrase>,
+    session_id: u64,
 ) {
     let http = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -552,17 +592,30 @@ fn transcriber(
             });
         }
     }
-    for phrase in rx.iter() {
+    let session_epoch = shared.sleep_epoch.load(Ordering::SeqCst);
+    let mut sleeping = false;
+    for queued in rx.iter() {
         let _done = InFlight(&shared);
-        let result = match phrase {
+        if queued.during_live
+            || sleeping
+            || shared.sleep_epoch.load(Ordering::SeqCst) != session_epoch
+        {
+            continue;
+        }
+        let was_live = shared.live.load(Ordering::SeqCst);
+        let result = match queued.phrase {
             Phrase::Text(t) => Ok(t),
             Phrase::Audio(seg, rate) => match cfg.engine {
                 SpeechEngine::System => system::transcribe(&seg, rate, cfg.language.as_deref()),
                 SpeechEngine::Api => transcribe(&http, &cfg, &seg, rate),
             },
         };
-        // In a live session the model hears the audio itself.
-        if shared.live.load(Ordering::SeqCst) {
+        // In a live session the model hears the audio itself; also drop
+        // phrases captured before a sleep word ended the session.
+        if was_live
+            || shared.live.load(Ordering::SeqCst)
+            || shared.sleep_epoch.load(Ordering::SeqCst) != session_epoch
+        {
             continue;
         }
         match result {
@@ -587,10 +640,47 @@ fn transcriber(
                 } else {
                     t
                 };
-                // The user talked over the agent: stop speaking. A bare
-                // "stop"/"wait" only meant "be quiet": don't send it on.
+                // The user talked over the agent: stop speaking. Check sleep
+                // phrases *before* the bare "be quiet" barge-in shortcut so
+                // "stop skydive" while TTS finishes still puts the mic to sleep.
                 let was_speaking = crate::speech::is_speaking();
                 crate::speech::stop();
+                let (wake_enabled, wake_name) = {
+                    let v = &shared.config.read().voice;
+                    (v.wake_word_enabled, v.wake_name.clone())
+                };
+                if wake_enabled && crate::wake::match_sleep(&t, &wake_name) {
+                    // Do not let a delayed sleep phrase from an older capture
+                    // session shut down a newer microphone session.
+                    if shared.voice_session_id.load(Ordering::SeqCst) != session_id {
+                        sleeping = true;
+                        continue;
+                    }
+                    log::info!("sleep word heard: {t:?}");
+                    shared.sleep_epoch.fetch_add(1, Ordering::SeqCst);
+                    if shared.running.load(Ordering::SeqCst)
+                        || shared.chatting.load(Ordering::SeqCst)
+                    {
+                        shared.request_stop();
+                        let _ = agent.send(AgentCmd::Stop);
+                    }
+                    shared.ui.lock().mic_off = true;
+                    let can_wake = cfg!(target_os = "macos")
+                        && wake_enabled
+                        && shared.wake_available.load(Ordering::SeqCst);
+                    let msg = if can_wake {
+                        let name = crate::wake::primary_name(&wake_name);
+                        format!("Sleeping — say \"hey {name}\" to wake.")
+                    } else {
+                        "Microphone off.".into()
+                    };
+                    shared.push_feed(crate::shared::FeedKind::System, msg);
+                    shared.repaint();
+                    // Stay in discard-only mode until the producer closes `rx`
+                    // so every queued/concurrent phrase still runs `InFlight::drop`.
+                    sleeping = true;
+                    continue;
+                }
                 let idle = !shared.running.load(Ordering::SeqCst) && !shared.chatting.load(Ordering::SeqCst);
                 if (was_speaking || barged)
                     && idle
@@ -663,7 +753,7 @@ fn transcribe(
 
 /// On-device recognition with the macOS Speech framework.
 #[cfg(target_os = "macos")]
-mod system {
+pub(crate) mod system {
     use anyhow::{anyhow, bail, Result};
     use block2::RcBlock;
     use objc2::AllocAnyThread;
@@ -700,6 +790,12 @@ mod system {
                 Ok(Self(recognizer))
             }
         }
+
+        /// Whether Apple's on-device model is available for this locale.
+        pub fn supports_on_device(&self) -> bool {
+            // SAFETY: plain read-only ObjC property getter on an owned recognizer.
+            unsafe { self.0.supportsOnDeviceRecognition() }
+        }
     }
 
     /// Live recognition of one phrase: audio is appended as it is recorded
@@ -715,15 +811,28 @@ mod system {
 
     impl Stream {
         pub fn start(rec: &Recognizer, rate: u32) -> Result<Self> {
+            Self::start_inner(rec, rate, false)
+        }
+
+        /// Start recognition that strictly requires on-device processing (fails
+        /// closed rather than streaming audio to Apple servers).
+        pub fn start_on_device(rec: &Recognizer, rate: u32) -> Result<Self> {
+            Self::start_inner(rec, rate, true)
+        }
+
+        fn start_inner(rec: &Recognizer, rate: u32, require_on_device: bool) -> Result<Self> {
             // SAFETY: objects we own; the handler only touches Send data.
             unsafe {
                 if !rec.0.isAvailable() {
                     bail!("speech recognition is not available right now");
                 }
+                if require_on_device && !rec.0.supportsOnDeviceRecognition() {
+                    bail!("on-device speech recognition is not available for this locale");
+                }
                 let request = SFSpeechAudioBufferRecognitionRequest::new();
                 request.setShouldReportPartialResults(true);
                 request.setAddsPunctuation(true);
-                if rec.0.supportsOnDeviceRecognition() {
+                if require_on_device || rec.0.supportsOnDeviceRecognition() {
                     request.setRequiresOnDeviceRecognition(true);
                 }
                 let format = AVAudioFormat::initStandardFormatWithSampleRate_channels(
@@ -930,7 +1039,7 @@ mod system {
 }
 
 #[cfg(not(target_os = "macos"))]
-mod system {
+pub(crate) mod system {
     use anyhow::{bail, Result};
     pub fn authorize() -> Result<()> {
         bail!("on-device speech is only available on macOS; set [voice] engine = \"api\"")
@@ -943,10 +1052,16 @@ mod system {
         pub fn new(_: Option<&str>) -> Result<Self> {
             bail!("on-device speech is only available on macOS")
         }
+        pub fn supports_on_device(&self) -> bool {
+            false
+        }
     }
     pub struct Stream;
     impl Stream {
         pub fn start(_: &Recognizer, _: u32) -> Result<Self> {
+            bail!("on-device speech is only available on macOS")
+        }
+        pub fn start_on_device(_: &Recognizer, _: u32) -> Result<Self> {
             bail!("on-device speech is only available on macOS")
         }
         pub fn append(&self, _: &[f32]) {}

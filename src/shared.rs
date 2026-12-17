@@ -190,6 +190,14 @@ pub struct Shared {
     pub mic_tap: Mutex<Option<MicTap>>,
     /// A live realtime-model session is running.
     pub live: AtomicBool,
+    /// Bumped whenever a sleep word ends a voice session, so queued or
+    /// in-flight transcriptions from that session are dropped.
+    pub sleep_epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic counter incremented on every `Voice::start()` so deferred
+    /// sleep effects from an older capture session never stop a newer one.
+    pub voice_session_id: std::sync::atomic::AtomicU64,
+    /// True once on-device wake-word standby has been verified available.
+    pub wake_available: AtomicBool,
     /// Where the agent last put the cursor (screen points).
     pub agent_x: AtomicI32,
     pub agent_y: AtomicI32,
@@ -222,6 +230,9 @@ impl Shared {
             last_task_end: Mutex::new(None),
             mic_tap: Mutex::new(None),
             live: AtomicBool::new(false),
+            sleep_epoch: std::sync::atomic::AtomicU64::new(0),
+            voice_session_id: std::sync::atomic::AtomicU64::new(0),
+            wake_available: AtomicBool::new(false),
             agent_x: AtomicI32::new(0),
             agent_y: AtomicI32::new(0),
             agent_cursor_visible: AtomicBool::new(false),

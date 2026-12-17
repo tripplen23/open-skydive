@@ -215,6 +215,18 @@ impl ChatModel for OpenAiCompatible {
                 .header("X-Title", "Open Skydive")
                 .header("HTTP-Referer", "https://github.com/open-skydive/open-skydive");
         }
+        if reqwest::Url::parse(&self.cfg.base_url)
+            .ok()
+            .and_then(|u| {
+                u.host_str().map(|h| {
+                    let h = h.to_ascii_lowercase();
+                    h == "opencode.ai" || h.ends_with(".opencode.ai")
+                })
+            })
+            .unwrap_or(false)
+        {
+            rb = rb.header("x-opencode-session", format!("open-skydive-{}", std::process::id()));
+        }
         let resp = rb.send()?;
         if !resp.status().is_success() {
             return Err(http_error(resp));

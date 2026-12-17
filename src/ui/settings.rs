@@ -311,6 +311,34 @@ impl SettingsPage {
                     ui.label(RichText::new(key_source(v.api_key.as_deref(), &v.api_key_env, v.api_key_file.as_deref())).size(12.5).color(pal.muted));
                 });
             }
+            if cfg!(target_os = "macos") {
+                row(ui, pal, "", |ui| {
+                    ui.checkbox(&mut v.wake_word_enabled, "Wake word (hands-free)");
+                });
+                if v.wake_word_enabled {
+                    row(ui, pal, "Assistant name", |ui| {
+                        text(ui, &mut v.wake_name, "skydive, sky dive", 260.0);
+                    });
+                    row(ui, pal, "", |ui| {
+                        let name = crate::wake::primary_name(&v.wake_name);
+                        ui.label(
+                            RichText::new(format!(
+                                "Say \"hey {name}\" to wake; \"sleep {name}\" or \"stop {name}\" to sleep. Comma-separated aliases are supported."
+                            ))
+                            .size(12.0)
+                            .color(pal.muted),
+                        );
+                    });
+                }
+            } else {
+                row(ui, pal, "Wake word", |ui| {
+                    ui.label(
+                        RichText::new("Hands-free wake word requires macOS on-device Speech Recognition.")
+                            .size(12.0)
+                            .color(pal.muted),
+                    );
+                });
+            }
             row(ui, pal, "", |ui| {
                 ui.checkbox(&mut v.early_start, "Start while I'm still talking");
             });

@@ -163,6 +163,12 @@ pub struct VoiceConfig {
     pub api_key_file: Option<String>,
     pub model: String,
     pub language: Option<String>,
+    /// Listen on-device for a wake phrase ("hey <wake_name>") while the main
+    /// microphone is off, and honour sleep phrases ("sleep <wake_name>").
+    pub wake_word_enabled: bool,
+    /// Assistant name for wake/sleep words; comma-separated aliases are
+    /// accepted (e.g. `"skydive, sky dive"` or `"jarvis"`).
+    pub wake_name: String,
     /// Start working on the first phrase while you are still talking.
     pub early_start: bool,
     /// A pause this long (seconds) ends a phrase and sends it.
@@ -207,6 +213,8 @@ impl Default for VoiceConfig {
             api_key_file: None,
             model: "whisper-1".into(),
             language: None,
+            wake_word_enabled: false,
+            wake_name: "skydive, sky dive".into(),
             early_start: true,
             pause_seconds: 0.7,
             silence_threshold: 0.012,
