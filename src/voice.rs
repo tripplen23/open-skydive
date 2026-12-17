@@ -145,13 +145,13 @@ impl Voice {
 
         // Segmenter → transcriber pipeline. Phrases are transcribed in order
         // on one thread so they reach the agent in the order spoken.
-        let (seg_tx, seg_rx) = crossbeam_channel::unbounded::<Phrase>();
+        let (seg_tx, seg_rx) = crossbeam_channel::unbounded::<QueuedPhrase>();
         let shared = self.shared.clone();
         let agent = self.agent.clone();
         let vcfg = cfg.clone();
         std::thread::Builder::new()
             .name("transcriber".into())
-            .spawn(move || transcriber(shared, agent, vcfg, seg_rx, session_id, live_session))?;
+            .spawn(move || transcriber(shared, agent, vcfg, seg_rx, session_id))?;
         let shared = self.shared.clone();
         let agent = self.agent.clone();
         let buf = self.buf.clone();
@@ -216,10 +216,17 @@ enum Phrase {
     Text(String),
 }
 
+struct QueuedPhrase {
+    phrase: Phrase,
+    /// True if captured while a realtime live call was active.
+    during_live: bool,
+}
+
 /// A live recognition that has been ended and is waiting for its final text.
 struct Finishing {
     stream: system::Stream,
     since: std::time::Instant,
+    during_live: bool,
 }
 
 fn segmenter(
@@ -227,7 +234,7 @@ fn segmenter(
     agent: Sender<AgentCmd>,
     buf: Arc<Buf>,
     cfg: VoiceConfig,
-    out: Sender<Phrase>,
+    out: Sender<QueuedPhrase>,
 ) {
     let rate = buf.rate.load(Ordering::SeqCst).max(8000) as usize;
     let tick = rate * TICK.as_millis() as usize / 1000;
@@ -273,8 +280,9 @@ fn segmenter(
     let hold_max = rate * 3;
 
     let send = |p: Phrase| {
+        let during_live = shared.live.load(Ordering::SeqCst);
         shared.phrases_in_flight.fetch_add(1, Ordering::SeqCst);
-        if out.send(p).is_err() {
+        if out.send(QueuedPhrase { phrase: p, during_live }).is_err() {
             shared.phrases_in_flight.fetch_sub(1, Ordering::SeqCst);
         }
     };
@@ -429,9 +437,14 @@ fn segmenter(
                 match stream.take() {
                     Some((mut st, _, _)) => {
                         st.end();
+                        let during_live = shared.live.load(Ordering::SeqCst);
                         // Counted as in flight until its text is sent.
                         shared.phrases_in_flight.fetch_add(1, Ordering::SeqCst);
-                        finishing.push(Finishing { stream: st, since: std::time::Instant::now() });
+                        finishing.push(Finishing {
+                            stream: st,
+                            since: std::time::Instant::now(),
+                            during_live,
+                        });
                     }
                     None if recognizer.is_none() => send(Phrase::Audio(audio[seg_start..len].to_vec(), rate as u32)),
                     None => {}
@@ -461,9 +474,16 @@ fn segmenter(
             };
             match text {
                 Some(t) => {
-                    finishing.remove(i);
+                    let f = finishing.remove(i);
+                    let during_live = f.during_live || shared.live.load(Ordering::SeqCst);
                     // Already counted when the stream ended.
-                    if out.send(Phrase::Text(t)).is_err() {
+                    if out
+                        .send(QueuedPhrase {
+                            phrase: Phrase::Text(t),
+                            during_live,
+                        })
+                        .is_err()
+                    {
                         shared.phrases_in_flight.fetch_sub(1, Ordering::SeqCst);
                     }
                 }
@@ -527,9 +547,8 @@ fn transcriber(
     shared: Arc<Shared>,
     agent: Sender<AgentCmd>,
     cfg: VoiceConfig,
-    rx: Receiver<Phrase>,
+    rx: Receiver<QueuedPhrase>,
     session_id: u64,
-    live_session: bool,
 ) {
     let http = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -559,13 +578,16 @@ fn transcriber(
     }
     let session_epoch = shared.sleep_epoch.load(Ordering::SeqCst);
     let mut sleeping = false;
-    for phrase in rx.iter() {
+    for queued in rx.iter() {
         let _done = InFlight(&shared);
-        if live_session || sleeping || shared.sleep_epoch.load(Ordering::SeqCst) != session_epoch {
+        if queued.during_live
+            || sleeping
+            || shared.sleep_epoch.load(Ordering::SeqCst) != session_epoch
+        {
             continue;
         }
         let was_live = shared.live.load(Ordering::SeqCst);
-        let result = match phrase {
+        let result = match queued.phrase {
             Phrase::Text(t) => Ok(t),
             Phrase::Audio(seg, rate) => match cfg.engine {
                 SpeechEngine::System => system::transcribe(&seg, rate, cfg.language.as_deref()),

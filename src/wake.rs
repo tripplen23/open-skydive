@@ -490,10 +490,11 @@ fn watcher_loop(
     failed_key: Arc<Mutex<Option<ConfigKey>>>,
 ) {
     let fail = |msg: String| {
+        let mut fk = failed_key.lock();
         if generation.load(Ordering::SeqCst) == my_gen {
             shared.wake_available.store(false, Ordering::SeqCst);
             shared.push_feed(crate::shared::FeedKind::Error, msg);
-            *failed_key.lock() = Some(key.clone());
+            *fk = Some(key.clone());
             active.store(false, Ordering::SeqCst);
             shared.repaint();
         }
