@@ -332,12 +332,17 @@ impl WakeWatcher {
 
     pub fn sync(&mut self, shared: &Arc<Shared>, main_listening: bool) {
         let cfg = shared.config.read().voice.clone();
-        let want = cfg!(target_os = "macos") && cfg.enabled && cfg.wake_word_enabled && !main_listening;
+        let want = cfg!(target_os = "macos")
+            && cfg.enabled
+            && cfg.wake_word_enabled
+            && !main_listening
+            && !shared.demo.load(Ordering::SeqCst);
         if !want {
             if self.stream.is_some() {
                 self.stop();
             }
-            if !cfg.wake_word_enabled {
+            if !cfg.wake_word_enabled || !cfg!(target_os = "macos") {
+                shared.wake_available.store(false, Ordering::SeqCst);
                 *self.failed_key.lock() = None;
             }
             return;
@@ -486,6 +491,7 @@ fn watcher_loop(
 ) {
     let fail = |msg: String| {
         if generation.load(Ordering::SeqCst) == my_gen {
+            shared.wake_available.store(false, Ordering::SeqCst);
             shared.push_feed(crate::shared::FeedKind::Error, msg);
             *failed_key.lock() = Some(key.clone());
             active.store(false, Ordering::SeqCst);
@@ -511,6 +517,9 @@ fn watcher_loop(
         log::warn!("wake word disabled: on-device speech recognition is not available for this locale");
         fail("Wake word requires on-device Speech Recognition for your locale (download offline dictation in macOS Keyboard settings).".into());
         return;
+    }
+    if generation.load(Ordering::SeqCst) == my_gen {
+        shared.wake_available.store(true, Ordering::SeqCst);
     }
     let rate = buf.rate.load(Ordering::SeqCst).max(8000);
     // Keep 0.25 s of rolling preroll so the first syllable ("hey") is not clipped.

@@ -221,7 +221,10 @@ impl Agent {
                             };
                             if crate::wake::match_sleep(t.trim(), &wake_name) {
                                 log::info!("live: sleep word heard ({:?})", t.trim());
-                                let msg = if wake_enabled {
+                                let can_wake = cfg!(target_os = "macos")
+                                    && wake_enabled
+                                    && self.shared.wake_available.load(Ordering::SeqCst);
+                                let msg = if can_wake {
                                     let name = crate::wake::primary_name(&wake_name);
                                     format!("Sleeping — say \"hey {name}\" to wake.")
                                 } else {

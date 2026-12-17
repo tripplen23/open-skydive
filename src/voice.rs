@@ -137,6 +137,12 @@ impl Voice {
         self.stream = Some(stream);
         self.buf.recording.store(true, Ordering::SeqCst);
 
+        // With a realtime model set up, the microphone opens a live call:
+        // audio and screen video stream straight to the model.
+        let rt = self.shared.config.read().realtime.clone();
+        let live_session = rt.enabled && rt.api_key().is_some();
+        let session_id = self.shared.voice_session_id.fetch_add(1, Ordering::SeqCst) + 1;
+
         // Segmenter → transcriber pipeline. Phrases are transcribed in order
         // on one thread so they reach the agent in the order spoken.
         let (seg_tx, seg_rx) = crossbeam_channel::unbounded::<Phrase>();
@@ -145,7 +151,7 @@ impl Voice {
         let vcfg = cfg.clone();
         std::thread::Builder::new()
             .name("transcriber".into())
-            .spawn(move || transcriber(shared, agent, vcfg, seg_rx))?;
+            .spawn(move || transcriber(shared, agent, vcfg, seg_rx, session_id, live_session))?;
         let shared = self.shared.clone();
         let agent = self.agent.clone();
         let buf = self.buf.clone();
@@ -156,11 +162,8 @@ impl Voice {
         if !self.shared.running.load(Ordering::SeqCst) {
             self.shared.set_status(Status::Listening);
         }
-        // With a realtime model set up, the microphone opens a live call:
-        // audio and screen video stream straight to the model.
-        let rt = self.shared.config.read().realtime.clone();
-        log::info!("microphone on (live call: {})", rt.enabled && rt.api_key().is_some());
-        if rt.enabled && rt.api_key().is_some() {
+        log::info!("microphone on (live call: {live_session})");
+        if live_session {
             self.live_requested = true;
             let _ = self.agent.send(AgentCmd::Live(true));
         }
@@ -525,6 +528,8 @@ fn transcriber(
     agent: Sender<AgentCmd>,
     cfg: VoiceConfig,
     rx: Receiver<Phrase>,
+    session_id: u64,
+    live_session: bool,
 ) {
     let http = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -556,7 +561,7 @@ fn transcriber(
     let mut sleeping = false;
     for phrase in rx.iter() {
         let _done = InFlight(&shared);
-        if sleeping || shared.sleep_epoch.load(Ordering::SeqCst) != session_epoch {
+        if live_session || sleeping || shared.sleep_epoch.load(Ordering::SeqCst) != session_epoch {
             continue;
         }
         let was_live = shared.live.load(Ordering::SeqCst);
@@ -607,6 +612,12 @@ fn transcriber(
                     (v.wake_word_enabled, v.wake_name.clone())
                 };
                 if crate::wake::match_sleep(&t, &wake_name) {
+                    // Do not let a delayed sleep phrase from an older capture
+                    // session shut down a newer microphone session.
+                    if shared.voice_session_id.load(Ordering::SeqCst) != session_id {
+                        sleeping = true;
+                        continue;
+                    }
                     log::info!("sleep word heard: {t:?}");
                     shared.sleep_epoch.fetch_add(1, Ordering::SeqCst);
                     if shared.running.load(Ordering::SeqCst)
@@ -616,7 +627,10 @@ fn transcriber(
                         let _ = agent.send(AgentCmd::Stop);
                     }
                     shared.ui.lock().mic_off = true;
-                    let msg = if wake_enabled {
+                    let can_wake = cfg!(target_os = "macos")
+                        && wake_enabled
+                        && shared.wake_available.load(Ordering::SeqCst);
+                    let msg = if can_wake {
                         let name = crate::wake::primary_name(&wake_name);
                         format!("Sleeping — say \"hey {name}\" to wake.")
                     } else {

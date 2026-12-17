@@ -283,7 +283,16 @@ fn synthesize(api: &ApiTts, voice: Option<&str>, text: &str) -> anyhow::Result<P
             .build()
             .unwrap_or_default()
     });
-    let (resp, format, wrap_pcm_16k) = if api.base_url.contains("elevenlabs.io") {
+    let is_elevenlabs = reqwest::Url::parse(&api.base_url)
+        .ok()
+        .and_then(|u| {
+            u.host_str().map(|h| {
+                let h = h.to_ascii_lowercase();
+                h == "elevenlabs.io" || h.ends_with(".elevenlabs.io")
+            })
+        })
+        .unwrap_or(false);
+    let (resp, format, wrap_pcm_16k) = if is_elevenlabs {
         let voice_id = voice.filter(|v| !v.trim().is_empty()).unwrap_or("21m00Tcm4TlvDq8ikWAM");
         let model_id = if api.model.starts_with("eleven_") {
             api.model.as_str()
