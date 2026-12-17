@@ -53,12 +53,13 @@ const SLEEP_SUFFIXES: &[&[&str]] = &[
     &["good", "night"],
 ];
 
-/// Primary display name (first comma-separated alias, e.g. `"skydive"`).
+/// Primary display name (first comma-separated alias with at least one token,
+/// e.g. `"skydive"`).
 pub fn primary_name(wake_name: &str) -> String {
     wake_name
         .split(',')
         .map(str::trim)
-        .find(|s| !s.is_empty())
+        .find(|s| !tokenize(s).is_empty())
         .unwrap_or("skydive")
         .to_string()
 }
@@ -373,6 +374,7 @@ impl WakeWatcher {
             }
             Err(e) => {
                 log::warn!("wake word standby unavailable: {e:#}");
+                shared.wake_available.store(false, Ordering::SeqCst);
                 *self.failed_key.lock() = Some(key);
             }
         }
@@ -579,6 +581,10 @@ fn watcher_loop(
         let now = Instant::now();
         if level > trigger_threshold {
             if rec_stream.is_none() {
+                if !recognizer.supports_on_device() {
+                    fail("Wake word stopped: on-device Speech Recognition is no longer available.".into());
+                    return;
+                }
                 match system::Stream::start(&recognizer, rate) {
                     Ok(st) => {
                         log::debug!("wake-word: voice detected (rms={level:.4})");
@@ -679,6 +685,7 @@ mod tests {
     #[test]
     fn primary_name_falls_back_cleanly() {
         assert_eq!(primary_name("jarvis, jar vis"), "jarvis");
+        assert_eq!(primary_name("!!!, jarvis"), "jarvis");
         assert_eq!(primary_name("  "), "skydive");
     }
 }
