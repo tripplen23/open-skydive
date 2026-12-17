@@ -170,6 +170,7 @@ impl Voice {
 
     pub fn stop(&mut self) {
         log::info!("microphone off");
+        self.shared.sleep_epoch.fetch_add(1, Ordering::SeqCst);
         // Also while the call is still connecting (`live` not yet set):
         // the agent reads this after `Live(true)` and ends the call.
         if std::mem::take(&mut self.live_requested) || self.shared.live.load(Ordering::SeqCst) {
@@ -559,6 +560,7 @@ fn transcriber(
             continue;
         }
         let was_live = shared.live.load(Ordering::SeqCst);
+        let epoch = shared.sleep_epoch.load(Ordering::SeqCst);
         let result = match phrase {
             Phrase::Text(t) => Ok(t),
             Phrase::Audio(seg, rate) => match cfg.engine {
@@ -567,8 +569,11 @@ fn transcriber(
             },
         };
         // In a live session the model hears the audio itself; also drop
-        // phrases captured during a live call that ended via sleep word.
-        if was_live || shared.live.load(Ordering::SeqCst) || shared.ui.lock().mic_off {
+        // phrases captured before a sleep word or microphone stop.
+        if was_live
+            || shared.live.load(Ordering::SeqCst)
+            || shared.sleep_epoch.load(Ordering::SeqCst) != epoch
+        {
             continue;
         }
         match result {
@@ -604,6 +609,7 @@ fn transcriber(
                 };
                 if crate::wake::match_sleep(&t, &wake_name) {
                     log::info!("sleep word heard: {t:?}");
+                    shared.sleep_epoch.fetch_add(1, Ordering::SeqCst);
                     if shared.running.load(Ordering::SeqCst)
                         || shared.chatting.load(Ordering::SeqCst)
                     {

@@ -283,26 +283,33 @@ fn synthesize(api: &ApiTts, voice: Option<&str>, text: &str) -> anyhow::Result<P
             .build()
             .unwrap_or_default()
     });
-    let (resp, format) = if api.base_url.contains("elevenlabs.io") {
+    let (resp, format, wrap_pcm_16k) = if api.base_url.contains("elevenlabs.io") {
         let voice_id = voice.filter(|v| !v.trim().is_empty()).unwrap_or("21m00Tcm4TlvDq8ikWAM");
         let model_id = if api.model.starts_with("eleven_") {
             api.model.as_str()
         } else {
             "eleven_flash_v2_5"
         };
+        let (out_fmt, ext, accept, wrap) = if cfg!(target_os = "macos") {
+            ("mp3_22050_32", "mp3", "audio/mpeg", false)
+        } else {
+            // Windows SoundPlayer and Linux aplay require WAV; request raw
+            // 16 kHz mono PCM16 and wrap it in a RIFF/WAVE header.
+            ("pcm_16000", "wav", "application/octet-stream", true)
+        };
         let url = format!(
-            "{}/text-to-speech/{voice_id}?output_format=mp3_22050_32",
+            "{}/text-to-speech/{voice_id}?output_format={out_fmt}",
             api.base_url.trim_end_matches('/')
         );
         let body = serde_json::json!({
             "text": text,
             "model_id": model_id,
         });
-        let mut req = http.post(&url).header("Accept", "audio/mpeg").json(&body);
+        let mut req = http.post(&url).header("Accept", accept).json(&body);
         if let Some(k) = &api.key {
             req = req.header("xi-api-key", k);
         }
-        (req.send()?, "mp3")
+        (req.send()?, ext, wrap)
     } else {
         let format = if cfg!(target_os = "macos") { "mp3" } else { "wav" };
         let url = format!("{}/audio/speech", api.base_url.trim_end_matches('/'));
@@ -316,7 +323,7 @@ fn synthesize(api: &ApiTts, voice: Option<&str>, text: &str) -> anyhow::Result<P
         if let Some(k) = &api.key {
             req = req.bearer_auth(k);
         }
-        (req.send()?, format)
+        (req.send()?, format, false)
     };
     let status = resp.status();
     if !status.is_success() {
@@ -324,13 +331,40 @@ fn synthesize(api: &ApiTts, voice: Option<&str>, text: &str) -> anyhow::Result<P
         anyhow::bail!("speech server {status}: {}", msg.chars().take(200).collect::<String>());
     }
     let bytes = resp.bytes()?;
+    let payload: Vec<u8> = if wrap_pcm_16k {
+        pcm16_to_wav(&bytes, 16_000)
+    } else {
+        bytes.to_vec()
+    };
     let path = std::env::temp_dir().join(format!(
         "open-skydive-tts-{}-{}.{format}",
         std::process::id(),
         N.fetch_add(1, Ordering::SeqCst)
     ));
-    std::fs::write(&path, &bytes)?;
+    std::fs::write(&path, &payload)?;
     Ok(path)
+}
+
+/// Wrap raw mono 16-bit little-endian PCM bytes in a standard 44-byte WAV container.
+fn pcm16_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
+    let data_len = pcm.len() as u32;
+    let byte_rate = sample_rate * 2;
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes());  // PCM format
+    out.extend_from_slice(&1u16.to_le_bytes());  // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());  // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
 }
 
 fn play(file: &std::path::Path) -> std::io::Result<Child> {

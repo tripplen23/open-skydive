@@ -190,6 +190,9 @@ pub struct Shared {
     pub mic_tap: Mutex<Option<MicTap>>,
     /// A live realtime-model session is running.
     pub live: AtomicBool,
+    /// Bumped whenever the microphone stops or sleeps, so in-flight
+    /// transcriptions from an ended voice session are dropped.
+    pub sleep_epoch: std::sync::atomic::AtomicU64,
     /// Where the agent last put the cursor (screen points).
     pub agent_x: AtomicI32,
     pub agent_y: AtomicI32,
@@ -222,6 +225,7 @@ impl Shared {
             last_task_end: Mutex::new(None),
             mic_tap: Mutex::new(None),
             live: AtomicBool::new(false),
+            sleep_epoch: std::sync::atomic::AtomicU64::new(0),
             agent_x: AtomicI32::new(0),
             agent_y: AtomicI32::new(0),
             agent_cursor_visible: AtomicBool::new(false),

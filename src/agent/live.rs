@@ -227,6 +227,7 @@ impl Agent {
                                 } else {
                                     "Microphone off.".into()
                                 };
+                                self.shared.sleep_epoch.fetch_add(1, Ordering::SeqCst);
                                 self.shared.push_feed(FeedKind::System, msg);
                                 self.shared.ui.lock().mic_off = true;
                                 hung_up = true;
