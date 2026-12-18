@@ -10,6 +10,7 @@ use objc2_app_kit::{
     NSWindowCollectionBehavior,
 };
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::ptr::NonNull;
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -18,15 +19,50 @@ use std::time::{Duration, Instant};
 /// ignores the mouse, so this never blocks input.
 const OVERLAY_LEVEL: isize = 1000;
 
-/// Last non-alphabetic delimiter key pressed via macOS `KeyDown` (e.g. Space,
-/// digits, or punctuation) while a Vietnamese input source is active. Used to
-/// recover delimiters swallowed by `winit 0.30`'s `insertText:` handler when
-/// macOS Vietnamese Simple Telex / Telex / VNI commits marked text.
-static LAST_IME_DELIMITER: Mutex<Option<(char, Instant)>> = Mutex::new(None);
+/// FIFO queue of non-alphabetic delimiter keys pressed via macOS `KeyDown`
+/// (e.g. Space, digits, or punctuation) while a Vietnamese input source is
+/// active. Used to recover delimiters swallowed by `winit 0.30`'s
+/// `insertText:` handler when macOS Vietnamese Simple Telex / Telex / VNI
+/// commits marked text — even when multiple keystrokes batch into one frame.
+static PENDING_IME_DELIMITERS: Mutex<VecDeque<(char, Instant)>> = Mutex::new(VecDeque::new());
 static IME_MONITOR_ONCE: Once = Once::new();
+const MAX_PENDING_DELIMITERS: usize = 8;
+const DELIMITER_TTL: Duration = Duration::from_millis(500);
 
 fn is_ime_delimiter(ch: char) -> bool {
-    !ch.is_alphabetic() && !ch.is_control()
+    // Exclude macOS AppKit function/arrow key scalars (NSUpArrowFunctionKey etc.).
+    let is_macos_fn_key = ('\u{F700}'..='\u{F8FF}').contains(&ch);
+    !ch.is_alphabetic() && !ch.is_control() && !is_macos_fn_key
+}
+
+fn record_keydown(
+    queue: &mut VecDeque<(char, Instant)>,
+    chars: Option<&str>,
+    is_vietnamese: bool,
+    has_cmd_or_ctrl: bool,
+    now: Instant,
+) {
+    while queue
+        .front()
+        .is_some_and(|(_, at)| now.saturating_duration_since(*at) > DELIMITER_TTL)
+    {
+        queue.pop_front();
+    }
+    if has_cmd_or_ctrl || !is_vietnamese {
+        return;
+    }
+    let Some(s) = chars else {
+        return;
+    };
+    let mut it = s.chars();
+    if let (Some(ch), None) = (it.next(), it.next())
+        && is_ime_delimiter(ch)
+    {
+        if queue.len() >= MAX_PENDING_DELIMITERS {
+            queue.pop_front();
+        }
+        queue.push_back((ch, now));
+    }
 }
 
 /// True when the active macOS keyboard input source is a Vietnamese IME
@@ -83,22 +119,15 @@ fn install_ime_monitor() {
                         | NSEventModifierFlags::Control
                         | NSEventModifierFlags::Option,
                 );
-                let mut recorded = None;
-                if !has_cmd_or_ctrl
-                    && is_vietnamese_input_source()
-                    && let Some(chars) = event.characters()
-                {
-                    let s = chars.to_string();
-                    let mut it = s.chars();
-                    if let (Some(ch), None) = (it.next(), it.next())
-                        && is_ime_delimiter(ch)
-                    {
-                        recorded = Some((ch, Instant::now()));
-                    }
-                }
-                // Always overwrite on every KeyDown so a previous delimiter
-                // never leaks onto a later unrelated key (e.g. Return).
-                *LAST_IME_DELIMITER.lock() = recorded;
+                let chars = event.characters().map(|s| s.to_string());
+                let is_vi = !has_cmd_or_ctrl && is_vietnamese_input_source();
+                record_keydown(
+                    &mut PENDING_IME_DELIMITERS.lock(),
+                    chars.as_deref(),
+                    is_vi,
+                    has_cmd_or_ctrl,
+                    Instant::now(),
+                );
             }
             event_ptr.as_ptr()
         });
@@ -113,38 +142,58 @@ fn install_ime_monitor() {
     });
 }
 
-fn restore_events(events: &mut Vec<egui::Event>, pending: &mut Option<(char, Instant)>) {
-    let Some((ch, at)) = *pending else {
-        return;
-    };
-    if at.elapsed() > Duration::from_millis(150) {
-        *pending = None;
+fn restore_events(events: &mut Vec<egui::Event>, pending: &mut VecDeque<(char, Instant)>) {
+    let now = Instant::now();
+    while pending
+        .front()
+        .is_some_and(|(_, at)| now.saturating_duration_since(*at) > DELIMITER_TTL)
+    {
+        pending.pop_front();
+    }
+    if pending.is_empty() {
         return;
     }
-    let commit_idx = events.iter().rposition(|e| {
-        matches!(e, egui::Event::Ime(egui::ImeEvent::Commit(s)) if !s.is_empty())
-    });
-    let Some(idx) = commit_idx else {
-        // No IME commit in this frame: if the delimiter arrived normally as
-        // `Event::Text`, clear it so it is never replayed later.
-        if events
-            .iter()
-            .any(|e| matches!(e, egui::Event::Text(t) if t.contains(ch)))
-        {
-            *pending = None;
+
+    let mut i = 0;
+    let mut saw_commit = false;
+    while i < events.len() {
+        let is_commit = matches!(
+            &events[i],
+            egui::Event::Ime(egui::ImeEvent::Commit(s)) if !s.is_empty()
+        );
+        if is_commit {
+            saw_commit = true;
+            let Some((ch, _)) = pending.pop_front() else {
+                break;
+            };
+            let already_in_commit = matches!(
+                &events[i],
+                egui::Event::Ime(egui::ImeEvent::Commit(s)) if s.ends_with(ch)
+            );
+            let already_next = matches!(
+                events.get(i + 1),
+                Some(egui::Event::Text(t)) if t.starts_with(ch)
+            );
+            if !already_in_commit && !already_next {
+                events.insert(i + 1, egui::Event::Text(ch.to_string()));
+                i += 1;
+            }
         }
-        return;
-    };
-    *pending = None;
-    let already_in_commit = matches!(
-        &events[idx],
-        egui::Event::Ime(egui::ImeEvent::Commit(s)) if s.ends_with(ch)
-    );
-    let already_after_commit = events[idx + 1..]
-        .iter()
-        .any(|e| matches!(e, egui::Event::Text(t) if t.starts_with(ch)));
-    if !already_in_commit && !already_after_commit {
-        events.insert(idx + 1, egui::Event::Text(ch.to_string()));
+        i += 1;
+    }
+
+    if !saw_commit {
+        // Normal (non-IME) keystrokes deliver their own `Event::Text`; pop
+        // matching delimiters so they are never replayed on a later commit.
+        for ev in events.iter() {
+            if let egui::Event::Text(t) = ev {
+                for c in t.chars() {
+                    if pending.front().is_some_and(|(ch, _)| *ch == c) {
+                        pending.pop_front();
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -152,7 +201,7 @@ fn restore_events(events: &mut Vec<egui::Event>, pending: &mut Option<(char, Ins
 /// commits marked text under macOS Vietnamese Simple Telex.
 pub fn restore_ime_delimiter(ctx: &egui::Context) {
     install_ime_monitor();
-    let mut pending = LAST_IME_DELIMITER.lock();
+    let mut pending = PENDING_IME_DELIMITERS.lock();
     ctx.input_mut(|i| restore_events(&mut i.events, &mut pending));
 }
 
@@ -222,9 +271,9 @@ mod tests {
             }),
             egui::Event::Ime(egui::ImeEvent::Commit("xin".into())),
         ];
-        let mut pending = Some((' ', Instant::now()));
+        let mut pending = VecDeque::from([(' ', Instant::now())]);
         restore_events(&mut events, &mut pending);
-        assert!(pending.is_none());
+        assert!(pending.is_empty());
         assert_eq!(events.len(), 3);
         assert_eq!(events[2], egui::Event::Text(" ".into()));
     }
@@ -232,37 +281,47 @@ mod tests {
     #[test]
     fn skips_restore_when_commit_already_ends_with_delimiter_or_text_present() {
         let mut events = vec![egui::Event::Ime(egui::ImeEvent::Commit("xin ".into()))];
-        let mut pending = Some((' ', Instant::now()));
+        let mut pending = VecDeque::from([(' ', Instant::now())]);
         restore_events(&mut events, &mut pending);
         assert_eq!(events.len(), 1);
 
         let mut events = vec![egui::Event::Text(" ".into())];
-        let mut pending = Some((' ', Instant::now()));
+        let mut pending = VecDeque::from([(' ', Instant::now())]);
         restore_events(&mut events, &mut pending);
-        assert!(pending.is_none());
+        assert!(pending.is_empty());
         assert_eq!(events.len(), 1);
     }
 
     #[test]
-    fn restores_space_even_when_unrelated_text_lands_in_same_frame() {
+    fn restores_space_even_when_following_letter_keydown_batches_in_same_frame() {
+        let now = Instant::now();
+        let mut pending = VecDeque::new();
+        // Simulate monitor seeing Space followed immediately by 'c' before the
+        // next egui frame runs.
+        record_keydown(&mut pending, Some(" "), true, false, now);
+        record_keydown(&mut pending, Some("c"), true, false, now);
+
         let mut events = vec![
             egui::Event::Ime(egui::ImeEvent::Commit("xin".into())),
             egui::Event::Text("c".into()),
         ];
-        let mut pending = Some((' ', Instant::now()));
         restore_events(&mut events, &mut pending);
-        assert!(pending.is_none());
+        assert!(pending.is_empty());
         assert_eq!(events.len(), 3);
         assert_eq!(events[1], egui::Event::Text(" ".into()));
         assert_eq!(events[2], egui::Event::Text("c".into()));
     }
 
     #[test]
-    fn treats_digits_and_symbols_as_ime_delimiters() {
+    fn treats_digits_and_symbols_as_ime_delimiters_and_excludes_macos_fn_keys() {
         assert!(is_ime_delimiter(' '));
         assert!(is_ime_delimiter('1'));
         assert!(is_ime_delimiter('@'));
         assert!(!is_ime_delimiter('a'));
         assert!(!is_ime_delimiter('\n'));
+        // macOS arrow / function keys (U+F700..=U+F8FF) must never be injected.
+        assert!(!is_ime_delimiter('\u{F700}'));
+        assert!(!is_ime_delimiter('\u{F702}'));
+        assert!(!is_ime_delimiter('\u{F728}'));
     }
 }
