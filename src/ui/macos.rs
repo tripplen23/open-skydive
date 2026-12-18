@@ -18,14 +18,57 @@ use std::time::{Duration, Instant};
 /// ignores the mouse, so this never blocks input.
 const OVERLAY_LEVEL: isize = 1000;
 
-/// Last non-alphanumeric delimiter key pressed via macOS `KeyDown` (e.g. Space
-/// or punctuation). Used to recover delimiters swallowed by `winit 0.30`'s
-/// `insertText:` handler when macOS Vietnamese Simple Telex commits marked text.
+/// Last non-alphabetic delimiter key pressed via macOS `KeyDown` (e.g. Space,
+/// digits, or punctuation) while a Vietnamese input source is active. Used to
+/// recover delimiters swallowed by `winit 0.30`'s `insertText:` handler when
+/// macOS Vietnamese Simple Telex / Telex / VNI commits marked text.
 static LAST_IME_DELIMITER: Mutex<Option<(char, Instant)>> = Mutex::new(None);
 static IME_MONITOR_ONCE: Once = Once::new();
 
 fn is_ime_delimiter(ch: char) -> bool {
-    ch == ' ' || matches!(ch, ',' | '.' | '?' | '!' | ':' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '-' | '/')
+    !ch.is_alphabetic() && !ch.is_control()
+}
+
+/// True when the active macOS keyboard input source is a Vietnamese IME
+/// (e.g. `com.apple.inputmethod.VietnameseIM.VietnameseSimpleTelex`), so CJK
+/// IMEs that intentionally use Space to confirm candidates without inserting
+/// a literal space are never affected.
+fn is_vietnamese_input_source() -> bool {
+    use objc2_foundation::NSString;
+    use std::ffi::c_void;
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        static kTISPropertyInputSourceID: *const c_void;
+        fn TISCopyCurrentKeyboardInputSource() -> *const c_void;
+        fn TISGetInputSourceProperty(
+            source: *const c_void,
+            property_key: *const c_void,
+        ) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    // SAFETY: Standard Carbon Text Input Services C API; `source` is owned
+    // (Create/Copy rule) and released with `CFRelease`. `prop` is a borrowed
+    // `CFStringRef`, toll-free bridged to `NSString` for the lifetime of `source`.
+    unsafe {
+        let source = TISCopyCurrentKeyboardInputSource();
+        if source.is_null() {
+            return false;
+        }
+        let prop = TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
+        let is_vi = if prop.is_null() {
+            false
+        } else {
+            let id = (&*(prop as *const NSString)).to_string();
+            id.contains("Vietnamese")
+        };
+        CFRelease(source);
+        is_vi
+    }
 }
 
 fn install_ime_monitor() {
@@ -40,7 +83,9 @@ fn install_ime_monitor() {
                         | NSEventModifierFlags::Control
                         | NSEventModifierFlags::Option,
                 );
+                let mut recorded = None;
                 if !has_cmd_or_ctrl
+                    && is_vietnamese_input_source()
                     && let Some(chars) = event.characters()
                 {
                     let s = chars.to_string();
@@ -48,9 +93,12 @@ fn install_ime_monitor() {
                     if let (Some(ch), None) = (it.next(), it.next())
                         && is_ime_delimiter(ch)
                     {
-                        *LAST_IME_DELIMITER.lock() = Some((ch, Instant::now()));
+                        recorded = Some((ch, Instant::now()));
                     }
                 }
+                // Always overwrite on every KeyDown so a previous delimiter
+                // never leaks onto a later unrelated key (e.g. Return).
+                *LAST_IME_DELIMITER.lock() = recorded;
             }
             event_ptr.as_ptr()
         });
@@ -66,8 +114,10 @@ fn install_ime_monitor() {
 }
 
 fn restore_events(events: &mut Vec<egui::Event>, pending: &mut Option<(char, Instant)>) {
-    let has_text = events.iter().any(|e| matches!(e, egui::Event::Text(_)));
-    if has_text {
+    let Some((ch, at)) = *pending else {
+        return;
+    };
+    if at.elapsed() > Duration::from_millis(150) {
         *pending = None;
         return;
     }
@@ -75,20 +125,25 @@ fn restore_events(events: &mut Vec<egui::Event>, pending: &mut Option<(char, Ins
         matches!(e, egui::Event::Ime(egui::ImeEvent::Commit(s)) if !s.is_empty())
     });
     let Some(idx) = commit_idx else {
-        if pending.is_some_and(|(_, at)| at.elapsed() > Duration::from_millis(150)) {
+        // No IME commit in this frame: if the delimiter arrived normally as
+        // `Event::Text`, clear it so it is never replayed later.
+        if events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Text(t) if t.contains(ch)))
+        {
             *pending = None;
         }
         return;
     };
-    let Some((ch, at)) = pending.take() else {
-        return;
-    };
-    if at.elapsed() > Duration::from_millis(150) {
-        return;
-    }
-    if let egui::Event::Ime(egui::ImeEvent::Commit(s)) = &events[idx]
-        && !s.ends_with(ch)
-    {
+    *pending = None;
+    let already_in_commit = matches!(
+        &events[idx],
+        egui::Event::Ime(egui::ImeEvent::Commit(s)) if s.ends_with(ch)
+    );
+    let already_after_commit = events[idx + 1..]
+        .iter()
+        .any(|e| matches!(e, egui::Event::Text(t) if t.starts_with(ch)));
+    if !already_in_commit && !already_after_commit {
         events.insert(idx + 1, egui::Event::Text(ch.to_string()));
     }
 }
@@ -186,5 +241,28 @@ mod tests {
         restore_events(&mut events, &mut pending);
         assert!(pending.is_none());
         assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn restores_space_even_when_unrelated_text_lands_in_same_frame() {
+        let mut events = vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("xin".into())),
+            egui::Event::Text("c".into()),
+        ];
+        let mut pending = Some((' ', Instant::now()));
+        restore_events(&mut events, &mut pending);
+        assert!(pending.is_none());
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1], egui::Event::Text(" ".into()));
+        assert_eq!(events[2], egui::Event::Text("c".into()));
+    }
+
+    #[test]
+    fn treats_digits_and_symbols_as_ime_delimiters() {
+        assert!(is_ime_delimiter(' '));
+        assert!(is_ime_delimiter('1'));
+        assert!(is_ime_delimiter('@'));
+        assert!(!is_ime_delimiter('a'));
+        assert!(!is_ime_delimiter('\n'));
     }
 }
