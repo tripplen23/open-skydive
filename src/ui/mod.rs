@@ -283,6 +283,8 @@ impl App {
         }
         let state = self.chat.clone();
         ctx.show_viewport_deferred(chat::viewport_id(), chat::ChatWindow::builder(self.screen), move |ui, _class| {
+            #[cfg(target_os = "macos")]
+            macos::restore_ime_delimiter(ui.ctx());
             state.lock().ui(ui);
         });
     }
@@ -338,6 +340,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(target_os = "macos")]
+        macos::restore_ime_delimiter(&ctx);
         overlay::prune(&self.shared);
         if let Some(m) = ctx.input(|i| i.viewport().monitor_size)
             && m.x > 100.0 {

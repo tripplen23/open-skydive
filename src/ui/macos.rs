@@ -3,12 +3,103 @@
 //! menus, and both windows should follow the user across Spaces and into
 //! full-screen apps.
 
+use block2::RcBlock;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSScreen, NSStatusWindowLevel, NSWindowCollectionBehavior};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSScreen, NSStatusWindowLevel,
+    NSWindowCollectionBehavior,
+};
+use parking_lot::Mutex;
+use std::ptr::NonNull;
+use std::sync::Once;
+use std::time::{Duration, Instant};
 
 /// Above menus and the Dock, like a screen-saver-level layer. The overlay
 /// ignores the mouse, so this never blocks input.
 const OVERLAY_LEVEL: isize = 1000;
+
+/// Last non-alphanumeric delimiter key pressed via macOS `KeyDown` (e.g. Space
+/// or punctuation). Used to recover delimiters swallowed by `winit 0.30`'s
+/// `insertText:` handler when macOS Vietnamese Simple Telex commits marked text.
+static LAST_IME_DELIMITER: Mutex<Option<(char, Instant)>> = Mutex::new(None);
+static IME_MONITOR_ONCE: Once = Once::new();
+
+fn is_ime_delimiter(ch: char) -> bool {
+    ch == ' ' || matches!(ch, ',' | '.' | '?' | '!' | ':' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '-' | '/')
+}
+
+fn install_ime_monitor() {
+    IME_MONITOR_ONCE.call_once(|| {
+        let handler = RcBlock::new(|event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+            // SAFETY: AppKit guarantees `event_ptr` is a valid `NSEvent` for the callback.
+            unsafe {
+                let event = event_ptr.as_ref();
+                let mods = event.modifierFlags();
+                let has_cmd_or_ctrl = mods.intersects(
+                    NSEventModifierFlags::Command
+                        | NSEventModifierFlags::Control
+                        | NSEventModifierFlags::Option,
+                );
+                if !has_cmd_or_ctrl
+                    && let Some(chars) = event.characters()
+                {
+                    let s = chars.to_string();
+                    let mut it = s.chars();
+                    if let (Some(ch), None) = (it.next(), it.next())
+                        && is_ime_delimiter(ch)
+                    {
+                        *LAST_IME_DELIMITER.lock() = Some((ch, Instant::now()));
+                    }
+                }
+            }
+            event_ptr.as_ptr()
+        });
+        // SAFETY: local monitor stays installed for the app lifetime.
+        unsafe {
+            if let Some(monitor) =
+                NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler)
+            {
+                std::mem::forget(monitor);
+            }
+        }
+    });
+}
+
+fn restore_events(events: &mut Vec<egui::Event>, pending: &mut Option<(char, Instant)>) {
+    let has_text = events.iter().any(|e| matches!(e, egui::Event::Text(_)));
+    if has_text {
+        *pending = None;
+        return;
+    }
+    let commit_idx = events.iter().rposition(|e| {
+        matches!(e, egui::Event::Ime(egui::ImeEvent::Commit(s)) if !s.is_empty())
+    });
+    let Some(idx) = commit_idx else {
+        if pending.is_some_and(|(_, at)| at.elapsed() > Duration::from_millis(150)) {
+            *pending = None;
+        }
+        return;
+    };
+    let Some((ch, at)) = pending.take() else {
+        return;
+    };
+    if at.elapsed() > Duration::from_millis(150) {
+        return;
+    }
+    if let egui::Event::Ime(egui::ImeEvent::Commit(s)) = &events[idx]
+        && !s.ends_with(ch)
+    {
+        events.insert(idx + 1, egui::Event::Text(ch.to_string()));
+    }
+}
+
+/// Work around `winit 0.30` swallowing the Space/punctuation keypress that
+/// commits marked text under macOS Vietnamese Simple Telex.
+pub fn restore_ime_delimiter(ctx: &egui::Context) {
+    install_ime_monitor();
+    let mut pending = LAST_IME_DELIMITER.lock();
+    ctx.input_mut(|i| restore_events(&mut i.events, &mut pending));
+}
 
 /// Apply the tweaks. Cheap; call periodically from the UI thread so it
 /// also covers display changes. Returns true once the overlay was found.
@@ -61,4 +152,39 @@ pub fn pin_windows(bar_title: &str, overlay_title: &str) -> bool {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_swallowed_space_after_ime_commit() {
+        let mut events = vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: String::new(),
+                active_range_chars: None,
+            }),
+            egui::Event::Ime(egui::ImeEvent::Commit("xin".into())),
+        ];
+        let mut pending = Some((' ', Instant::now()));
+        restore_events(&mut events, &mut pending);
+        assert!(pending.is_none());
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2], egui::Event::Text(" ".into()));
+    }
+
+    #[test]
+    fn skips_restore_when_commit_already_ends_with_delimiter_or_text_present() {
+        let mut events = vec![egui::Event::Ime(egui::ImeEvent::Commit("xin ".into()))];
+        let mut pending = Some((' ', Instant::now()));
+        restore_events(&mut events, &mut pending);
+        assert_eq!(events.len(), 1);
+
+        let mut events = vec![egui::Event::Text(" ".into())];
+        let mut pending = Some((' ', Instant::now()));
+        restore_events(&mut events, &mut pending);
+        assert!(pending.is_none());
+        assert_eq!(events.len(), 1);
+    }
 }
