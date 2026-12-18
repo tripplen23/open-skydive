@@ -65,11 +65,10 @@ fn record_keydown(
     }
 }
 
-/// True when the active macOS keyboard input source is a Vietnamese IME
-/// (e.g. `com.apple.inputmethod.VietnameseIM.VietnameseSimpleTelex`), so CJK
-/// IMEs that intentionally use Space to confirm candidates without inserting
-/// a literal space are never affected.
-fn is_vietnamese_input_source() -> bool {
+/// True when the active macOS keyboard input source is Vietnamese Telex /
+/// Simple Telex (excludes Vietnamese VNI where digits 0-9 are tone keys, and
+/// CJK IMEs where Space confirms candidates without inserting a literal space).
+fn is_vietnamese_telex_input_source() -> bool {
     use objc2_foundation::NSString;
     use std::ffi::c_void;
 
@@ -96,14 +95,14 @@ fn is_vietnamese_input_source() -> bool {
             return false;
         }
         let prop = TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
-        let is_vi = if prop.is_null() {
+        let is_telex = if prop.is_null() {
             false
         } else {
             let id = (&*(prop as *const NSString)).to_string();
-            id.contains("Vietnamese")
+            id.contains("Vietnamese") && id.contains("Telex")
         };
         CFRelease(source);
-        is_vi
+        is_telex
     }
 }
 
@@ -120,11 +119,11 @@ fn install_ime_monitor() {
                         | NSEventModifierFlags::Option,
                 );
                 let chars = event.characters().map(|s| s.to_string());
-                let is_vi = !has_cmd_or_ctrl && is_vietnamese_input_source();
+                let is_telex = !has_cmd_or_ctrl && is_vietnamese_telex_input_source();
                 record_keydown(
                     &mut PENDING_IME_DELIMITERS.lock(),
                     chars.as_deref(),
-                    is_vi,
+                    is_telex,
                     has_cmd_or_ctrl,
                     Instant::now(),
                 );
@@ -155,45 +154,30 @@ fn restore_events(events: &mut Vec<egui::Event>, pending: &mut VecDeque<(char, I
     }
 
     let mut i = 0;
-    let mut saw_commit = false;
     while i < events.len() {
-        let is_commit = matches!(
-            &events[i],
-            egui::Event::Ime(egui::ImeEvent::Commit(s)) if !s.is_empty()
-        );
-        if is_commit {
-            saw_commit = true;
+        if let egui::Event::Ime(egui::ImeEvent::Commit(s)) = &events[i]
+            && !s.is_empty()
+        {
             let Some((ch, _)) = pending.pop_front() else {
                 break;
             };
-            let already_in_commit = matches!(
-                &events[i],
-                egui::Event::Ime(egui::ImeEvent::Commit(s)) if s.ends_with(ch)
-            );
+            let already_in_commit = s.ends_with(ch);
             let already_next = matches!(
                 events.get(i + 1),
                 Some(egui::Event::Text(t)) if t.starts_with(ch)
             );
             if !already_in_commit && !already_next {
                 events.insert(i + 1, egui::Event::Text(ch.to_string()));
-                i += 1;
+                i += 1; // skip the synthetic Text event we just inserted
             }
-        }
-        i += 1;
-    }
-
-    if !saw_commit {
-        // Normal (non-IME) keystrokes deliver their own `Event::Text`; pop
-        // matching delimiters so they are never replayed on a later commit.
-        for ev in events.iter() {
-            if let egui::Event::Text(t) = ev {
-                for c in t.chars() {
-                    if pending.front().is_some_and(|(ch, _)| *ch == c) {
-                        pending.pop_front();
-                    }
+        } else if let egui::Event::Text(t) = &events[i] {
+            for c in t.chars() {
+                if pending.front().is_some_and(|(ch, _)| *ch == c) {
+                    pending.pop_front();
                 }
             }
         }
+        i += 1;
     }
 }
 
@@ -323,5 +307,28 @@ mod tests {
         assert!(!is_ime_delimiter('\u{F700}'));
         assert!(!is_ime_delimiter('\u{F702}'));
         assert!(!is_ime_delimiter('\u{F728}'));
+    }
+
+    #[test]
+    fn consumes_normally_delivered_delimiter_in_mixed_commit_frame() {
+        let now = Instant::now();
+        let mut pending = VecDeque::new();
+        record_keydown(&mut pending, Some(" "), true, false, now);
+        record_keydown(&mut pending, Some(","), true, false, now);
+
+        let mut events = vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("xin".into())),
+            egui::Event::Text(",".into()),
+        ];
+        restore_events(&mut events, &mut pending);
+        assert!(pending.is_empty(), "delivered comma must not stay queued");
+        assert_eq!(
+            events,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("xin".into())),
+                egui::Event::Text(" ".into()),
+                egui::Event::Text(",".into()),
+            ]
+        );
     }
 }
