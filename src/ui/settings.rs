@@ -516,7 +516,8 @@ impl SettingsPage {
                 ui.checkbox(
                     &mut b.confirm_sends,
                     "Wait for my OK before sending, posting, paying or permanently deleting",
-                );
+                )
+                .on_hover_text("Applies to guarded commands and sensitive actions flagged by the model.");
             });
             row(ui, pal, "Max steps per task", |ui| {
                 ui.add(egui::DragValue::new(&mut b.max_turns).range(1..=2000));

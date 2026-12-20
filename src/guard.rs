@@ -35,16 +35,19 @@ const BLOCKED_TEXT: &[(&str, &str)] = &[
     ("| sh", "pipes into a shell"),
 ];
 
-const REVIEW_TEXT: &[(&str, &str)] = &[
+const CONFIRM_TEXT: &[(&str, &str)] = &[
     ("rm -rf", "Permanently delete files"),
     ("rm -r", "Permanently delete files"),
-    ("sudo ", "Run a command as administrator"),
     ("git push --force", "Force-push over remote history"),
     ("git push -f", "Force-push over remote history"),
     ("drop table", "Delete a database table"),
     ("drop database", "Delete a database"),
     ("truncate table", "Delete all rows in a table"),
     ("shutdown", "Shut down the computer"),
+];
+
+const REVIEW_TEXT: &[(&str, &str)] = &[
+    ("sudo ", "Run a command as administrator"),
 ];
 
 /// Shortcuts that permanently delete or empty the trash.
@@ -85,6 +88,7 @@ pub(crate) fn normalise_combo(c: &str) -> String {
 }
 
 pub fn check(p: &Planned) -> Verdict {
+    let mut deferred_review: Option<String> = None;
     match &p.action {
         Action::Type { text } => {
             let lower = text.to_lowercase();
@@ -93,12 +97,15 @@ pub fn check(p: &Planned) -> Verdict {
                     return Verdict::Block(format!("Blocked: typing this {why}."));
                 }
             }
+            for (pat, why) in CONFIRM_TEXT {
+                if lower.contains(pat) {
+                    return Verdict::Confirm((*why).to_string());
+                }
+            }
             for (pat, why) in REVIEW_TEXT {
                 if lower.contains(pat) {
-                    if *pat == "sudo " {
-                        return Verdict::Review((*why).to_string());
-                    }
-                    return Verdict::Confirm((*why).to_string());
+                    deferred_review = Some((*why).to_string());
+                    break;
                 }
             }
         }
@@ -125,6 +132,9 @@ pub fn check(p: &Planned) -> Verdict {
                 .filter(|r| !r.trim().is_empty())
                 .unwrap_or_else(|| p.action.describe()),
         );
+    }
+    if let Some(why) = deferred_review {
+        return Verdict::Review(why);
     }
     Verdict::Allow
 }
@@ -156,6 +166,14 @@ mod tests {
         assert!(matches!(
             check(&planned(Action::Type { text: "sudo apt update".into() }, false)),
             Verdict::Review(_)
+        ));
+        assert!(matches!(
+            check(&planned(Action::Type { text: "sudo git push --force origin main".into() }, false)),
+            Verdict::Confirm(_)
+        ));
+        assert!(matches!(
+            check(&planned(Action::Type { text: "sudo apt update".into() }, true)),
+            Verdict::Confirm(_)
         ));
         assert!(matches!(
             check(&planned(Action::Type { text: "rm -rf build".into() }, false)),

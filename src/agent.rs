@@ -1542,6 +1542,13 @@ impl Agent {
             match self.rx.recv_timeout(Duration::from_millis(30)) {
                 Ok(AgentCmd::ApproveReview) => return ReviewOutcome::Approved,
                 Ok(AgentCmd::CancelReview) => return ReviewOutcome::Cancelled,
+                Ok(AgentCmd::Resume) => {
+                    // If the user paused ("wait") while confirmation was pending,
+                    // Resume restores the review card so Approve/Cancel return.
+                    self.shared.takeover.store(false, Ordering::SeqCst);
+                    self.shared.voice_paused.store(false, Ordering::SeqCst);
+                    self.shared.set_status(Status::Review(review.clone()));
+                }
                 Ok(AgentCmd::Message(t)) | Ok(AgentCmd::Chat(t)) => {
                     // New direction during review cancels the action.
                     self.pending.push(t);
