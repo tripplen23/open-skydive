@@ -232,7 +232,7 @@ fn check_guard(name: &str, args: &Value) -> Result<Option<Value>> {
                     "content": [{ "type": "text", "text": why }]
                 })));
             }
-            Verdict::Review(why) if !confirm => {
+            Verdict::Review(why) | Verdict::Confirm(why) if !confirm => {
                 return Ok(Some(json!({
                     "isError": true,
                     "content": [{
@@ -241,7 +241,7 @@ fn check_guard(name: &str, args: &Value) -> Result<Option<Value>> {
                     }]
                 })));
             }
-            Verdict::Review(_) => {}
+            Verdict::Review(_) | Verdict::Confirm(_) => {}
         }
     }
     Ok(None)

@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 /// Words that mark an app as a web browser ("Brave Browser", "Google Chrome").
 const BROWSER_WORDS: &[&str] = &[
     "browser", "safari", "chrome", "chromium", "brave", "firefox", "arc", "edge", "opera", "vivaldi", "orion",
-    "comet", "dia", "zen",
+    "comet", "dia", "zen", "duckduckgo", "floorp", "librewolf", "waterfox", "thorium", "sigmaos", "whale", "yandex",
+    "epiphany", "konqueror", "msedge",
 ];
 
 /// Whether an app name is a web browser.
@@ -99,6 +100,12 @@ mod tests {
         assert!(is_browser("Google Chrome"));
         assert!(is_browser("Safari"));
         assert!(is_browser("Arc"));
+        for b in [
+            "DuckDuckGo", "Floorp", "LibreWolf", "Waterfox", "Thorium",
+            "SigmaOS", "Whale", "Yandex", "Tor Browser", "Mullvad Browser",
+        ] {
+            assert!(is_browser(b), "{b}");
+        }
         assert!(!is_browser("Archive Utility"));
         assert!(!is_browser("Finder"));
         assert!(!is_browser("Code"));

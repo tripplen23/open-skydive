@@ -318,6 +318,9 @@ pub struct BehaviorConfig {
     /// How long Open Skydive waits for your review before a sensitive action
     /// (sending a message, deleting files permanently, purchases).
     pub review_seconds: f32,
+    /// Sending, posting, paying and permanent deletes wait for an explicit
+    /// OK instead of counting down automatically.
+    pub confirm_sends: bool,
     pub max_turns: u32,
     /// Opens the bar, or stops a running session.
     pub hotkey: String,
@@ -334,6 +337,7 @@ impl Default for BehaviorConfig {
             speed: SpeedTier::Default,
             mouse_speed: MouseSpeed::Normal,
             review_seconds: 3.0,
+            confirm_sends: true,
             max_turns: 200,
             hotkey: "cmd+shift+space".into(),
             open_chat_on_launch: true,

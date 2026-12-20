@@ -510,7 +510,13 @@ impl SettingsPage {
             });
             row(ui, pal, "Review pause", |ui| {
                 ui.add(egui::Slider::new(&mut b.review_seconds, 0.0..=10.0).suffix(" s"))
-                    .on_hover_text("Countdown before sending, deleting or paying. 0 turns it off.");
+                    .on_hover_text("Countdown before reviewed actions. 0 turns it off.");
+            });
+            row(ui, pal, "", |ui| {
+                ui.checkbox(
+                    &mut b.confirm_sends,
+                    "Wait for my OK before sending, posting, paying or permanently deleting",
+                );
             });
             row(ui, pal, "Max steps per task", |ui| {
                 ui.add(egui::DragValue::new(&mut b.max_turns).range(1..=2000));

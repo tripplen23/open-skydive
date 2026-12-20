@@ -2,8 +2,10 @@
 //!
 //! * `Block`: never executed (destructive shell commands and the like); the
 //!   model is told why.
+//! * `Confirm`: sends, posts, pays or permanently deletes; waits for explicit
+//!   user approval when `behavior.confirm_sends` is enabled (otherwise counts down).
 //! * `Review`: Open Skydive pauses for a few seconds with a visible countdown so
-//!   you can cancel (sending messages, permanent deletion, purchases).
+//!   you can cancel (admin commands and similar).
 //! * `Allow`: runs immediately.
 
 use crate::tools::{Action, Planned};
@@ -12,6 +14,7 @@ use crate::tools::{Action, Planned};
 pub enum Verdict {
     Allow,
     Review(String),
+    Confirm(String),
     Block(String),
 }
 
@@ -92,7 +95,10 @@ pub fn check(p: &Planned) -> Verdict {
             }
             for (pat, why) in REVIEW_TEXT {
                 if lower.contains(pat) {
-                    return Verdict::Review((*why).to_string());
+                    if *pat == "sudo " {
+                        return Verdict::Review((*why).to_string());
+                    }
+                    return Verdict::Confirm((*why).to_string());
                 }
             }
         }
@@ -100,7 +106,7 @@ pub fn check(p: &Planned) -> Verdict {
             let n = normalise_combo(combo);
             for (pat, why) in REVIEW_KEYS {
                 if normalise_combo(pat) == n {
-                    return Verdict::Review((*why).to_string());
+                    return Verdict::Confirm((*why).to_string());
                 }
             }
         }
@@ -113,7 +119,7 @@ pub fn check(p: &Planned) -> Verdict {
         _ => {}
     }
     if p.sensitive {
-        return Verdict::Review(
+        return Verdict::Confirm(
             p.reason
                 .clone()
                 .filter(|r| !r.trim().is_empty())
@@ -140,7 +146,7 @@ mod tests {
     #[test]
     fn does_not_block_subpaths() {
         let v = check(&planned(Action::Type { text: "rm -rf /tmp/build".into() }, false));
-        assert!(matches!(v, Verdict::Review(_)), "{v:?}");
+        assert!(matches!(v, Verdict::Confirm(_)), "{v:?}");
         let v = check(&planned(Action::Type { text: "ls | shuf".into() }, false));
         assert_eq!(v, Verdict::Allow);
     }
@@ -148,16 +154,20 @@ mod tests {
     #[test]
     fn reviews_deletes_and_sensitive_actions() {
         assert!(matches!(
-            check(&planned(Action::Type { text: "rm -rf build".into() }, false)),
+            check(&planned(Action::Type { text: "sudo apt update".into() }, false)),
             Verdict::Review(_)
+        ));
+        assert!(matches!(
+            check(&planned(Action::Type { text: "rm -rf build".into() }, false)),
+            Verdict::Confirm(_)
         ));
         assert!(matches!(
             check(&planned(Action::Key { combo: "Shift+Cmd+Backspace".into() }, false)),
-            Verdict::Review(_)
+            Verdict::Confirm(_)
         ));
         assert!(matches!(
             check(&planned(Action::Click { x: 1.0, y: 1.0, button: "left".into(), clicks: 1 }, true)),
-            Verdict::Review(_)
+            Verdict::Confirm(_)
         ));
     }
 

@@ -710,12 +710,12 @@ impl ChatWindow {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("{} · {:.0}s", r.description, r.remaining().as_secs_f32().ceil()))
+                                RichText::new(format!("{} · {}", r.description, r.short()))
                                     .size(13.0)
                                     .color(pal.text),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if pill(ui, pal, "Continue", true).clicked() {
+                                if pill(ui, pal, r.go(), true).clicked() {
                                     self.send(AgentCmd::ApproveReview);
                                 }
                                 if pill(ui, pal, "Cancel", false).clicked() {

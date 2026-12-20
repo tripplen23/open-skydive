@@ -991,7 +991,7 @@ impl Agent {
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("{} can change or delete data", tool.name));
-            match self.review(&desc, &reason) {
+            match self.review(&desc, &reason, true) {
                 ReviewOutcome::Approved => {}
                 ReviewOutcome::Cancelled => {
                     self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
@@ -1059,14 +1059,18 @@ impl Agent {
         };
         let desc = planned.action.describe();
 
-        match guard::check(&planned) {
-            Verdict::Allow => {}
+        let review_req = match guard::check(&planned) {
+            Verdict::Allow => None,
             Verdict::Block(why) => {
                 self.shared.push_feed(FeedKind::Error, why.clone());
                 self.log("blocked", &format!("{desc}: {why}"));
                 return (why, After::Continue);
             }
-            Verdict::Review(reason) => match self.review(&desc, &reason) {
+            Verdict::Review(reason) => Some((reason, false)),
+            Verdict::Confirm(reason) => Some((reason, true)),
+        };
+        if let Some((reason, wait)) = review_req {
+            match self.review(&desc, &reason, wait) {
                 ReviewOutcome::Approved => {}
                 ReviewOutcome::Cancelled => {
                     self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
@@ -1077,7 +1081,7 @@ impl Agent {
                     );
                 }
                 ReviewOutcome::Stopped => return ("stopped by the user".into(), After::Interrupt),
-            },
+            }
         }
 
         if matches!(
@@ -1513,13 +1517,18 @@ impl Agent {
         true
     }
 
-    fn review(&mut self, desc: &str, reason: &str) -> ReviewOutcome {
-        let secs = self.shared.config.read().behavior.review_seconds.max(0.0);
+    fn review(&mut self, desc: &str, reason: &str, confirm: bool) -> ReviewOutcome {
+        let (secs, confirm_sends) = {
+            let b = &self.shared.config.read().behavior;
+            (b.review_seconds.max(0.0), b.confirm_sends)
+        };
+        let waits = confirm && confirm_sends;
         let review = Review {
             description: desc.to_string(),
             reason: reason.to_string(),
             started: Instant::now(),
             duration: Duration::from_secs_f32(secs),
+            waits,
         };
         self.shared.set_status(Status::Review(review.clone()));
         self.log("review", reason);
@@ -1527,7 +1536,7 @@ impl Agent {
             if self.shared.stop_requested() {
                 return ReviewOutcome::Stopped;
             }
-            if review.remaining().is_zero() {
+            if !review.waits && review.remaining().is_zero() {
                 return ReviewOutcome::Approved;
             }
             match self.rx.recv_timeout(Duration::from_millis(30)) {

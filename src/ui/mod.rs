@@ -1041,15 +1041,14 @@ impl App {
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Review before Open Skydive continues").strong().size(13.5));
                         ui.label(RichText::new(&r.reason).size(13.0).color(pal.text));
-                        let secs = r.remaining().as_secs_f32().ceil();
                         ui.label(
-                            RichText::new(format!("Continuing in {secs:.0}s · Esc Esc to stop"))
+                            RichText::new(format!("{} · Esc Esc to stop", r.hint()))
                                 .size(12.0)
                                 .color(pal.muted),
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pill(ui, pal, "Continue", true).clicked() {
+                        if pill(ui, pal, r.go(), true).clicked() {
                             self.send(AgentCmd::ApproveReview);
                         }
                         if pill(ui, pal, "Cancel", false).clicked() {
