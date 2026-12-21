@@ -1176,7 +1176,14 @@ impl App {
         });
         row(ui, "Review pause", &mut |ui| {
             ui.add(egui::Slider::new(&mut cfg.behavior.review_seconds, 0.0..=10.0).suffix(" s"))
-                .on_hover_text("How long to wait before a sensitive action (sending, deleting, paying). 0 turns it off.");
+                .on_hover_text("Countdown before reviewed actions. 0 turns it off.");
+        });
+        row(ui, "", &mut |ui| {
+            ui.checkbox(
+                &mut cfg.behavior.confirm_sends,
+                "Wait for my OK before sending, posting, paying or permanently deleting",
+            )
+            .on_hover_text("Applies to guarded commands and sensitive actions flagged by the model.");
         });
 
         section(ui, pal, "Voice");

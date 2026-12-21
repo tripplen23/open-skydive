@@ -7,14 +7,23 @@ use std::time::{Duration, Instant};
 /// Words that mark an app as a web browser ("Brave Browser", "Google Chrome").
 const BROWSER_WORDS: &[&str] = &[
     "browser", "safari", "chrome", "chromium", "brave", "firefox", "arc", "edge", "opera", "vivaldi", "orion",
-    "comet", "dia", "zen", "duckduckgo", "floorp", "librewolf", "waterfox", "thorium", "sigmaos", "whale",
+    "comet", "dia", "zen", "duckduckgo", "floorp", "librewolf", "waterfox", "sigmaos", "whale",
     "epiphany", "konqueror", "msedge",
 ];
 
+/// Browser names that share a brand word with non-browser apps (e.g.
+/// "Yandex Disk", "Thorium Reader"), so match only the exact app name.
+const EXACT_BROWSERS: &[&str] = &["yandex", "thorium"];
+
 /// Whether an app name is a web browser.
 pub fn is_browser(name: &str) -> bool {
-    name.split(|c: char| !c.is_alphanumeric())
-        .any(|w| BROWSER_WORDS.contains(&w.to_lowercase().as_str()))
+    let lower = name.trim().to_lowercase();
+    if EXACT_BROWSERS.contains(&lower.as_str()) {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| BROWSER_WORDS.contains(&w))
 }
 
 /// Whether the app called `front` is the one asked for as `wanted`
@@ -102,11 +111,12 @@ mod tests {
         assert!(is_browser("Arc"));
         for b in [
             "DuckDuckGo", "Floorp", "LibreWolf", "Waterfox", "Thorium",
-            "SigmaOS", "Whale", "Yandex Browser", "Tor Browser", "Mullvad Browser",
+            "SigmaOS", "Whale", "Yandex", "Yandex Browser", "Tor Browser", "Mullvad Browser",
         ] {
             assert!(is_browser(b), "{b}");
         }
         assert!(!is_browser("Yandex Disk"));
+        assert!(!is_browser("Thorium Reader"));
         assert!(!is_browser("Archive Utility"));
         assert!(!is_browser("Finder"));
         assert!(!is_browser("Code"));

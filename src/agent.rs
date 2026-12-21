@@ -1523,7 +1523,7 @@ impl Agent {
             (b.review_seconds.max(0.0), b.confirm_sends)
         };
         let waits = confirm && confirm_sends;
-        let review = Review {
+        let mut review = Review {
             description: desc.to_string(),
             reason: reason.to_string(),
             started: Instant::now(),
@@ -1536,22 +1536,39 @@ impl Agent {
             if self.shared.stop_requested() {
                 return ReviewOutcome::Stopped;
             }
-            if !review.waits && review.remaining().is_zero() {
+            if !review.waits
+                && review.remaining().is_zero()
+                && !self.shared.takeover.load(Ordering::SeqCst)
+            {
                 return ReviewOutcome::Approved;
             }
             match self.rx.recv_timeout(Duration::from_millis(30)) {
                 Ok(AgentCmd::ApproveReview) => return ReviewOutcome::Approved,
-                Ok(AgentCmd::CancelReview) => return ReviewOutcome::Cancelled,
+                Ok(AgentCmd::CancelReview) => {
+                    if matches!(self.shared.status(), Status::Review(_)) {
+                        self.shared.set_status(Status::Thinking);
+                    }
+                    return ReviewOutcome::Cancelled;
+                }
                 Ok(AgentCmd::Resume) => {
                     // If the user paused ("wait") while confirmation was pending,
-                    // Resume restores the review card so Approve/Cancel return.
+                    // Resume restores the review card and restarts timed countdowns.
                     self.shared.takeover.store(false, Ordering::SeqCst);
                     self.shared.voice_paused.store(false, Ordering::SeqCst);
+                    review.started = Instant::now();
                     self.shared.set_status(Status::Review(review.clone()));
                 }
                 Ok(AgentCmd::Message(t)) | Ok(AgentCmd::Chat(t)) => {
-                    // New direction during review cancels the action.
-                    self.pending.push(t);
+                    // New direction during review cancels the action and clears
+                    // any active pause so the turn-based loop processes it immediately.
+                    self.shared.takeover.store(false, Ordering::SeqCst);
+                    self.shared.voice_paused.store(false, Ordering::SeqCst);
+                    if matches!(self.shared.status(), Status::Review(_) | Status::Paused) {
+                        self.shared.set_status(Status::Thinking);
+                    }
+                    if !self.shared.live.load(Ordering::SeqCst) {
+                        self.pending.push(t);
+                    }
                     return ReviewOutcome::Cancelled;
                 }
                 Ok(AgentCmd::Stop) | Ok(AgentCmd::NewSession) => {

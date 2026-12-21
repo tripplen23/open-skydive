@@ -709,8 +709,13 @@ impl ChatWindow {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            let summary = if !r.reason.trim().is_empty() && r.reason != r.description {
+                                format!("{} — {} · {}", r.description, r.reason, r.short())
+                            } else {
+                                format!("{} · {}", r.description, r.short())
+                            };
                             ui.label(
-                                RichText::new(format!("{} · {}", r.description, r.short()))
+                                RichText::new(summary)
                                     .size(13.0)
                                     .color(pal.text),
                             );
