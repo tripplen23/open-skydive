@@ -74,6 +74,7 @@ fn run(shared: Arc<Shared>, (w, h): (f32, f32)) {
                 reason: "Send the photo to #design".into(),
                 started: Instant::now(),
                 duration: Duration::from_secs(4),
+                waits: false,
             }),
             (w * 0.66, h * 0.74),
         ),

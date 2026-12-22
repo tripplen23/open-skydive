@@ -35,7 +35,7 @@ const RESUME: &[&str] = &[
     "you can continue", "keep at it", "back to it", "all good",
 ];
 const YES: &[&str] = &[
-    "yes", "yeah", "yep", "yup", "sure", "do it", "send it", "send", "confirm", "go ahead",
+    "yes", "yeah", "yep", "yup", "ok", "okay", "sure", "do it", "send it", "send", "confirm", "go ahead",
     "yes send it", "yes do it", "approve", "looks good", "that's fine", "thats fine", "correct",
 ];
 const NO: &[&str] = &[

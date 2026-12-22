@@ -1041,15 +1041,14 @@ impl App {
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Review before Open Skydive continues").strong().size(13.5));
                         ui.label(RichText::new(&r.reason).size(13.0).color(pal.text));
-                        let secs = r.remaining().as_secs_f32().ceil();
                         ui.label(
-                            RichText::new(format!("Continuing in {secs:.0}s · Esc Esc to stop"))
+                            RichText::new(format!("{} · Esc Esc to stop", r.hint()))
                                 .size(12.0)
                                 .color(pal.muted),
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pill(ui, pal, "Continue", true).clicked() {
+                        if pill(ui, pal, r.go(), true).clicked() {
                             self.send(AgentCmd::ApproveReview);
                         }
                         if pill(ui, pal, "Cancel", false).clicked() {
@@ -1177,7 +1176,14 @@ impl App {
         });
         row(ui, "Review pause", &mut |ui| {
             ui.add(egui::Slider::new(&mut cfg.behavior.review_seconds, 0.0..=10.0).suffix(" s"))
-                .on_hover_text("How long to wait before a sensitive action (sending, deleting, paying). 0 turns it off.");
+                .on_hover_text("Countdown before reviewed actions. 0 turns it off.");
+        });
+        row(ui, "", &mut |ui| {
+            ui.checkbox(
+                &mut cfg.behavior.confirm_sends,
+                "Wait for my OK before sending, posting, paying or permanently deleting",
+            )
+            .on_hover_text("Applies to guarded commands and sensitive actions flagged by the model.");
         });
 
         section(ui, pal, "Voice");

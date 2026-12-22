@@ -166,7 +166,7 @@ enum Button {
 fn pill_state(status: &Status, listening: bool, speaking: bool, running: bool, chatting: bool, live: bool) -> (String, Button) {
     if live {
         let label = match status {
-            Status::Review(r) => format!("Review · {:.0}s", r.remaining().as_secs_f32().ceil()),
+            Status::Review(r) => format!("Review · {}", r.short()),
             Status::Paused => "Paused".into(),
             Status::Thinking => "Connecting".into(),
             Status::Acting(s) => match first_word(s) {
@@ -179,7 +179,7 @@ fn pill_state(status: &Status, listening: bool, speaking: bool, running: bool, c
         return (label, Button::Stop);
     }
     match status {
-        Status::Review(r) => (format!("Review · {:.0}s", r.remaining().as_secs_f32().ceil()), Button::Stop),
+        Status::Review(r) => (format!("Review · {}", r.short()), Button::Stop),
         Status::Paused => ("Paused".into(), Button::Stop),
         Status::Thinking => ("Thinking".into(), Button::Stop),
         Status::Acting(s) => match first_word(s) {
@@ -456,10 +456,9 @@ impl App {
         left.set_width(bar.width() * (1.0 - r.progress()));
         ui.painter().rect_filled(left, 2.0, pal.warn);
         ui.horizontal(|ui| {
-            let secs = r.remaining().as_secs_f32().ceil();
-            ui.label(RichText::new(format!("Continuing in {secs:.0}s")).size(12.0).color(pal.muted));
+            ui.label(RichText::new(r.hint()).size(12.0).color(pal.muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if pill(ui, pal, "Continue", true).clicked() {
+                if pill(ui, pal, r.go(), true).clicked() {
                     self.send(AgentCmd::ApproveReview);
                 }
                 if pill(ui, pal, "Cancel", false).clicked() {
@@ -563,8 +562,17 @@ mod tests {
             reason: "Send".into(),
             started: Instant::now(),
             duration: Duration::from_secs(3),
+            waits: false,
         });
         assert_eq!(pill_state(&review, false, false, true, false, false).0, "Review · 3s");
+        let confirm = Status::Review(Review {
+            description: "Clicking".into(),
+            reason: "Send".into(),
+            started: Instant::now(),
+            duration: Duration::from_secs(3),
+            waits: true,
+        });
+        assert_eq!(pill_state(&confirm, false, false, true, false, false).0, "Review · OK?");
         assert_eq!(Mood::of(&Status::Thinking, true, true), Mood::Thinking);
         assert_eq!(Mood::of(&Status::Idle, true, false), Mood::Listening);
     }
