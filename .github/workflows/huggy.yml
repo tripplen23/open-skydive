@@ -24,7 +24,12 @@ jobs:
       - uses: tripplen23/huggy-pr-agent@v1
         with:
           mode: review
-          api_key: ${{ secrets.OPENCODE_GO_KEY }}
+          model: google-vertex/gemini-4-carbon
+          fallback_model: google-vertex/gemini-3.8-flash
+          gcp_project: ${{ secrets.GCP_PROJECT }}
+          gcp_location: global
+          gcp_credentials_json: ${{ secrets.GOOGLE_VERTEX_CREDENTIALS }}
+          max_parallel_bundles: "2"
 
   command:
     if: >-
@@ -71,7 +76,12 @@ jobs:
         if: steps.check_repo.outputs.same_repo == 'true'
         with:
           mode: comment
-          api_key: ${{ secrets.OPENCODE_GO_KEY }}
+          model: google-vertex/gemini-4-carbon
+          fallback_model: google-vertex/gemini-3.8-flash
+          gcp_project: ${{ secrets.GCP_PROJECT }}
+          gcp_location: global
+          gcp_credentials_json: ${{ secrets.GOOGLE_VERTEX_CREDENTIALS }}
+          max_parallel_bundles: "2"
           setup_cmd: ""
           verify_cmd: "cargo test"
           guarded_paths: ".github Cargo.toml Cargo.lock LICENSE-MIT LICENSE-APACHE scripts"
